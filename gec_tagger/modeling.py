@@ -31,6 +31,15 @@ class TaggerPredictionOutput:
     max_error_probability: torch.Tensor  # (batch,) max $INCORRECT prob
 
 
+def _move_to_device(model: nn.Module, device: torch.device) -> None:
+    """Move a model in place.
+
+    torch types Module.to through a descriptor that only binds on a
+    Module-typed reference, so the call is made through this parameter.
+    """
+    model.to(device)
+
+
 def _build_encoder(base_config, add_pooling_layer: bool):
     if add_pooling_layer:
         try:

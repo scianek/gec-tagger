@@ -1,0 +1,607 @@
+"""Two-phase training: cold epochs on a frozen encoder, then full fine-tuning.
+
+$START is passed as the first input word, so it gets its own supervised slot.
+Leading insertions are tagged there.
+
+Checkpoints are plain HuggingFace directories, output_dir/checkpoint-<step>,
+so Predictor.from_pretrained() loads them directly.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+import shutil
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+
+# torch ships GradScaler but its stub's __all__ does not list it.
+from torch.amp import GradScaler  # pyright: ignore[reportPrivateImportUsage]
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+from transformers import get_scheduler
+
+from .modeling import Tagger, _move_to_device
+
+PathLike = str | Path
+
+_PRECISION_DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16}
+
+
+def _resolve_precision(precision: str, device: torch.device) -> str:
+    """Resolve "auto" to a dtype the device supports.
+
+    bf16 is preferred because fp16 can overflow in LayerNorm-heavy encoders.
+    """
+    if precision != "auto":
+        return precision
+    if device.type != "cuda":
+        return "fp32"
+    return "bf16" if torch.cuda.is_bf16_supported() else "fp16"
+
+
+# Values accepted by save_strategy and eval_strategy. "no" disables.
+_STRATEGIES = ("no", "epoch", "steps")
+
+
+@dataclass
+class TrainingArguments:
+    """Hyperparameters for Trainer. Label smoothing lives on TaggerConfig.
+
+    Saving follows transformers.TrainingArguments: checkpoints are
+    output_dir/checkpoint-<global_step> directories written at each
+    save_strategy interval ("no", "epoch" or "steps"), and save_total_limit
+    prunes the oldest ones. The checkpoint holding the best validation loss is
+    remembered as best_model_checkpoint rather than being written to a
+    separate directory.
+
+    eval_strategy picks when validation runs, and load_best_model_at_end
+    reloads the best checkpoint's weights once training finishes and writes
+    that model to output_dir. Early stopping counts evaluations without a new
+    best loss.
+
+    overwrite_output_dir lets a run start in a directory that already holds
+    checkpoints, clearing them first. Without it, such a directory raises an
+    error.
+    """
+
+    output_dir: PathLike
+    overwrite_output_dir: bool = False
+
+    save_strategy: str = "epoch"
+    save_steps: int = 500
+    save_total_limit: int | None = None
+
+    eval_strategy: str = "epoch"
+    eval_steps: int = 500
+
+    load_best_model_at_end: bool = True
+
+    # The tagger's two-phase schedule.
+    n_epochs: int = 10
+    n_cold_epochs: int = 2
+    batch_size: int = 16
+    grad_accumulation: int = 1
+    lr: float = 1e-5
+    cold_lr: float = 1e-3
+    scheduler: str = "linear"
+    warmup_steps: int = 500
+    weight_decay: float = 0.0
+    early_stopping_patience: int = 0  # evaluations without a new best. 0 disables
+    max_grad_norm: float = 1.0
+    gradient_checkpointing: bool = False
+    seed: int = 42
+    num_workers: int = 0
+    precision: str = "fp32"
+    log_every: int = 100  # refresh metrics every N batches. 0 is every batch
+    device: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.save_strategy not in _STRATEGIES:
+            raise ValueError(
+                f"save_strategy must be one of {list(_STRATEGIES)}, "
+                f"got {self.save_strategy!r}"
+            )
+        if self.eval_strategy not in _STRATEGIES:
+            raise ValueError(
+                f"eval_strategy must be one of {list(_STRATEGIES)}, "
+                f"got {self.eval_strategy!r}"
+            )
+        if self.save_strategy == "steps" and self.save_steps < 1:
+            raise ValueError(f"save_steps must be at least 1, got {self.save_steps}")
+        if self.eval_strategy == "steps" and self.eval_steps < 1:
+            raise ValueError(f"eval_steps must be at least 1, got {self.eval_steps}")
+        if self.load_best_model_at_end:
+            if self.save_strategy != self.eval_strategy:
+                raise ValueError(
+                    "load_best_model_at_end requires the save and eval strategy "
+                    "to match, but found\n- Evaluation strategy: "
+                    f"{self.eval_strategy}\n- Save strategy: {self.save_strategy}"
+                )
+            if self.save_strategy == "no":
+                raise ValueError(
+                    "load_best_model_at_end=True needs saving and evaluation; "
+                    "set both strategies to 'epoch' or 'steps', or turn "
+                    "load_best_model_at_end off"
+                )
+            if self.save_strategy == "steps" and self.save_steps % self.eval_steps:
+                raise ValueError(
+                    "load_best_model_at_end requires save_steps to be a round "
+                    f"multiple of eval_steps, but found save_steps={self.save_steps} "
+                    f"and eval_steps={self.eval_steps}"
+                )
+        if self.early_stopping_patience > 0 and self.eval_strategy == "no":
+            raise ValueError(
+                "early_stopping_patience needs an eval_strategy other than 'no'"
+            )
+        if self.n_epochs < 1:
+            raise ValueError(f"n_epochs must be at least 1, got {self.n_epochs}")
+        if self.precision not in ("fp32", "auto", *_PRECISION_DTYPES):
+            raise ValueError(
+                "precision must be one of "
+                f"{sorted(('fp32', 'auto', *_PRECISION_DTYPES))}, "
+                f"got {self.precision!r}"
+            )
+        if self.n_cold_epochs < 0 or self.n_cold_epochs > self.n_epochs:
+            raise ValueError(
+                "n_cold_epochs must satisfy 0 <= n_cold_epochs <= n_epochs, "
+                f"got n_cold_epochs={self.n_cold_epochs}, n_epochs={self.n_epochs}"
+            )
+
+
+class Trainer:
+    """Two-phase trainer. The tokenizer must already hold $START."""
+
+    def __init__(
+        self,
+        model: Tagger,
+        tokenizer,
+        train_dataset,
+        eval_dataset=None,
+        args: TrainingArguments | None = None,
+    ):
+        self.model = model
+        self.tokenizer = tokenizer
+        self.train_dataset = train_dataset
+        self.eval_dataset = eval_dataset
+        self.args = args or TrainingArguments(output_dir="runs/default")
+
+        device_str = self.args.device or (
+            "cuda" if torch.cuda.is_available() else "cpu"
+        )
+        self.device = torch.device(device_str)
+        self.args.precision = _resolve_precision(self.args.precision, self.device)
+        if self.args.precision != "fp32" and self.device.type != "cuda":
+            raise ValueError(
+                f"precision={self.args.precision!r} requires a CUDA device, "
+                f"got device={self.device}"
+            )
+
+        self.history: dict[str, list] = {"train": [], "eval": []}
+        self.best_eval_loss: float = float("inf")
+        self.best_model_checkpoint: Path | None = None
+        self.global_step = 0
+        self.patience_counter = 0
+        self._last_saved_step: int | None = None
+        self._stop_training = False
+
+    def train(self) -> dict[str, Any]:
+        """Run the full two-phase schedule and return a summary dict.
+
+        Saves land in output_dir/checkpoint-<global_step> at each
+        save_strategy interval. With load_best_model_at_end the weights of the
+        best checkpoint are loaded when training finishes, and the resulting
+        model is written to output_dir itself.
+        """
+        args = self.args
+        self._seed_everything(args.seed)
+        self.history = {"train": [], "eval": []}
+        self.best_eval_loss = float("inf")
+        self.best_model_checkpoint = None
+        self.global_step = 0
+        self.patience_counter = 0
+        self._last_saved_step = None
+        self._stop_training = False
+
+        output_dir = Path(args.output_dir)
+        self._prepare_output_dir(output_dir)
+        with open(output_dir / "training_args.json", "w", encoding="utf-8") as f:
+            json.dump(asdict(args), f, indent=2, default=str)
+
+        train_loader = self._make_loader(self.train_dataset, shuffle=True)
+        eval_loader = None
+        if self.eval_dataset is not None and args.eval_strategy != "no":
+            eval_loader = self._make_loader(self.eval_dataset, shuffle=False)
+
+        _move_to_device(self.model, self.device)
+        if args.gradient_checkpointing:
+            self.model.bert.gradient_checkpointing_enable()
+        optimizer = self._build_optimizer()
+
+        n_warm_epochs = args.n_epochs - args.n_cold_epochs
+        steps_per_epoch = math.ceil(len(train_loader) / args.grad_accumulation)
+        total_warm_steps = steps_per_epoch * n_warm_epochs
+        lr_scheduler = None
+        if total_warm_steps > 0:
+            lr_scheduler = get_scheduler(
+                name=args.scheduler,
+                optimizer=optimizer,
+                num_warmup_steps=args.warmup_steps,
+                num_training_steps=total_warm_steps,
+            )
+
+        autocast_dtype = _PRECISION_DTYPES.get(args.precision)
+        scaler = GradScaler(
+            self.device.type, enabled=args.precision == "fp16"
+        )
+
+        for epoch in range(args.n_epochs):
+            cold = epoch < args.n_cold_epochs
+            if cold:
+                self.model.freeze_encoder()
+                self._set_lr(optimizer, args.cold_lr)
+            elif epoch == args.n_cold_epochs:
+                self.model.unfreeze_encoder()
+                self._set_lr(optimizer, args.lr)
+                self.patience_counter = 0
+
+            phase = "cold" if cold else "warm"
+            print(f"=== Epoch {epoch} ({phase}) ===")
+
+            train_log = self._run_epoch(
+                loader=train_loader,
+                optimizer=optimizer,
+                # Cold epochs hold cold_lr. Stepping the scheduler would
+                # overwrite it and consume the warmup budget.
+                lr_scheduler=lr_scheduler if not cold else None,
+                scaler=scaler,
+                autocast_dtype=autocast_dtype,
+                epoch=epoch,
+                training=True,
+                eval_loader=eval_loader,
+            )
+            self.history["train"].append({"epoch": epoch, "phase": phase, **train_log})
+            print(
+                f"[epoch {epoch}] train loss={train_log['loss']:.4f} "
+                f"acc={train_log['accuracy']:.4f} acc_d={train_log['accuracy_d']:.4f}"
+            )
+
+            stop = self._stop_training
+            if eval_loader is not None and args.eval_strategy == "epoch":
+                eval_log = self._evaluate(eval_loader, epoch, autocast_dtype)
+                stop = self._track(eval_log, epoch=epoch, step=self.global_step,
+                                   cold=cold) or stop
+
+            if args.save_strategy == "epoch" and self.global_step > 0:
+                self._save_checkpoint()
+            self._write_history(output_dir / "log.json")
+
+            if stop:
+                break
+
+        self._finish(output_dir)
+        return self._summary(output_dir)
+
+    def _summary(self, output_dir: Path) -> dict[str, Any]:
+        return {
+            "output_dir": str(output_dir),
+            "n_epochs": self.args.n_epochs,
+            "epochs_trained": len(self.history["train"]),
+            "best_eval_loss": self.best_eval_loss,
+            "best_model_checkpoint": (
+                None
+                if self.best_model_checkpoint is None
+                else str(self.best_model_checkpoint)
+            ),
+        }
+
+    def _finish(self, output_dir: Path) -> None:
+        """Leave a loadable model in output_dir, best weights when enabled."""
+        if self.args.load_best_model_at_end and self.best_model_checkpoint is not None:
+            self._load_model_state(self.best_model_checkpoint)
+            _move_to_device(self.model, self.device)
+            print(f"Loaded best checkpoint {self.best_model_checkpoint}")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        self.model.save_pretrained(output_dir)
+        self.tokenizer.save_pretrained(output_dir)
+        print(f"Done. Best eval loss: {self.best_eval_loss:.4f}")
+        print(f"Model: {output_dir}")
+
+    def _evaluate(
+        self,
+        loader: DataLoader,
+        epoch: int,
+        autocast_dtype: torch.dtype | None,
+        step: int | None = None,
+    ) -> dict[str, float]:
+        eval_log = self._run_epoch(
+            loader=loader,
+            optimizer=None,
+            lr_scheduler=None,
+            scaler=None,
+            autocast_dtype=autocast_dtype,
+            epoch=epoch,
+            training=False,
+        )
+        entry: dict[str, float] = {"epoch": epoch}
+        if step is not None:
+            entry["step"] = step
+        entry.update(eval_log)
+        self.history["eval"].append(entry)
+        where = f"epoch {epoch}" if step is None else f"step {step}"
+        print(
+            f"[{where}] eval loss={eval_log['loss']:.4f} "
+            f"acc={eval_log['accuracy']:.4f} acc_d={eval_log['accuracy_d']:.4f}"
+        )
+        return eval_log
+
+    def _track(
+        self,
+        eval_log: dict[str, float],
+        *,
+        epoch: int,
+        step: int,
+        cold: bool,
+    ) -> bool:
+        """Track one evaluation. True means training should stop.
+
+        Cold evaluations can't own the best checkpoint or count against
+        patience.
+        """
+        args = self.args
+        where = (
+            f"epoch {epoch}"
+            if args.eval_strategy == "epoch"
+            else f"step {step}"
+        )
+        improved = not cold and eval_log["loss"] < self.best_eval_loss
+        if improved:
+            self.best_eval_loss = eval_log["loss"]
+            if args.save_strategy != "no":
+                self.best_model_checkpoint = self._save_checkpoint()
+                print(
+                    f"[{where}] new best eval loss ({self.best_eval_loss:.4f}), "
+                    f"saved {self.best_model_checkpoint.name}"
+                )
+        if cold:
+            return False
+        if improved:
+            self.patience_counter = 0
+            return False
+
+        self.patience_counter += 1
+        if args.early_stopping_patience <= 0:
+            return False
+        print(
+            f"[{where}] eval loss ({eval_log['loss']:.4f}) did not improve "
+            f"(patience: {self.patience_counter}/{args.early_stopping_patience})"
+        )
+        if self.patience_counter < args.early_stopping_patience:
+            return False
+        print(
+            f"[{where}] no new best eval loss in {self.patience_counter} evals, "
+            "stopping early"
+        )
+        return True
+
+    def _prepare_output_dir(self, output_dir: Path) -> None:
+        """Refuse to reuse a directory that holds another run's checkpoints.
+
+        Checkpoints are accepted only when overwrite_output_dir allows the
+        directory to be cleared.
+        """
+        existing = (
+            [
+                path
+                for path in output_dir.glob("checkpoint-*")
+                if path.name.removeprefix("checkpoint-").isdigit() and path.is_dir()
+            ]
+            if output_dir.exists()
+            else []
+        )
+        if existing:
+            if not self.args.overwrite_output_dir:
+                raise ValueError(
+                    f"Output directory ({output_dir}) already exists and contains "
+                    "checkpoints. Use overwrite_output_dir=True or "
+                    "resume_from_checkpoint=True."
+                )
+            for path in existing:
+                shutil.rmtree(path, ignore_errors=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+    def evaluate(self) -> dict[str, float]:
+        if self.eval_dataset is None:
+            raise ValueError("evaluate() requires an eval_dataset")
+        eval_loader = self._make_loader(self.eval_dataset, shuffle=False)
+        return self._run_epoch(
+            loader=eval_loader,
+            optimizer=None,
+            lr_scheduler=None,
+            scaler=None,
+            autocast_dtype=_PRECISION_DTYPES.get(self.args.precision),
+            epoch=0,
+            training=False,
+        )
+
+    def _make_loader(self, dataset, shuffle: bool) -> DataLoader:
+        return DataLoader(
+            dataset,
+            batch_size=self.args.batch_size,
+            shuffle=shuffle,
+            num_workers=self.args.num_workers,
+            pin_memory=self.device.type == "cuda",
+        )
+
+    def _run_epoch(
+        self,
+        loader: DataLoader,
+        optimizer: torch.optim.Optimizer | None,
+        lr_scheduler,
+        scaler: GradScaler | None,
+        autocast_dtype: torch.dtype | None,
+        epoch: int,
+        training: bool,
+        eval_loader: DataLoader | None = None,
+    ) -> dict[str, float]:
+        args = self.args
+        cold = epoch < args.n_cold_epochs
+        accum = args.grad_accumulation if training else 1
+        totals = {"loss": 0.0, "accuracy": 0.0, "accuracy_d": 0.0}
+        n_batches = 0
+
+        if training:
+            self.model.train()
+        else:
+            self.model.eval()
+
+        progress = tqdm(
+            loader,
+            total=len(loader),
+            desc=f"epoch {epoch} [{'train' if training else 'eval'}]",
+            leave=False,
+        )
+        for step, batch in enumerate(progress):
+            batch = {
+                k: v.to(self.device, non_blocking=self.device.type == "cuda")
+                for k, v in batch.items()
+            }
+            with torch.autocast(
+                device_type=self.device.type,
+                dtype=autocast_dtype,
+                enabled=autocast_dtype is not None,
+            ):
+                outputs = self.model(**batch)
+                loss = outputs.loss
+                if training and accum > 1:
+                    loss = loss / accum
+
+            if training:
+                assert optimizer is not None and scaler is not None
+                scaler.scale(loss).backward()
+                if (step + 1) % accum == 0:
+                    if args.max_grad_norm > 0:
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(
+                            self.model.parameters(), args.max_grad_norm
+                        )
+                    scaler.step(optimizer)
+                    scaler.update()
+                    optimizer.zero_grad(set_to_none=True)
+                    if lr_scheduler is not None:
+                        lr_scheduler.step()
+                    self.global_step += 1
+
+                    if (
+                        args.save_strategy == "steps"
+                        and self.global_step > 0
+                        and self.global_step % args.save_steps == 0
+                    ):
+                        self._save_checkpoint()
+
+                    if (
+                        eval_loader is not None
+                        and args.eval_strategy == "steps"
+                        and self.global_step % args.eval_steps == 0
+                    ):
+                        eval_log = self._evaluate(
+                            eval_loader, epoch, autocast_dtype, step=self.global_step
+                        )
+                        self.model.train()
+                        if self._track(
+                            eval_log,
+                            epoch=epoch,
+                            step=self.global_step,
+                            cold=cold,
+                        ):
+                            self._stop_training = True
+                            break
+
+            totals["loss"] += loss.item() * (accum if training else 1)
+            totals["accuracy"] += outputs.accuracy.item()
+            totals["accuracy_d"] += outputs.accuracy_d.item()
+            n_batches += 1
+
+            if (
+                training
+                and args.log_every > 0
+                and self.global_step % args.log_every == 0
+                and self.global_step > 0
+            ):
+                progress.set_postfix(
+                    loss=f"{totals['loss'] / n_batches:.4f}",
+                    lr=None if optimizer is None else f"{optimizer.param_groups[0]['lr']:.2e}",
+                )
+
+        # A trailing partial group never reached an optimizer step, so drop
+        # its gradients instead of carrying them into the next epoch.
+        if training and len(loader) % accum != 0:
+            assert optimizer is not None
+            optimizer.zero_grad(set_to_none=True)
+
+        return {k: v / max(n_batches, 1) for k, v in totals.items()}
+
+    def _build_optimizer(self) -> torch.optim.Optimizer:
+        """Built before the encoder unfreezes, so frozen params are in it too."""
+        args = self.args
+        decay, no_decay = [], []
+        for name, param in self.model.named_parameters():
+            if param.ndim <= 1 or name.endswith("bias"):
+                no_decay.append(param)
+            else:
+                decay.append(param)
+        groups = [
+            {"params": decay, "weight_decay": args.weight_decay},
+            {"params": no_decay, "weight_decay": 0.0},
+        ]
+        return torch.optim.AdamW(groups, lr=args.lr)
+
+    @staticmethod
+    def _set_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+
+    @staticmethod
+    def _seed_everything(seed: int) -> None:
+        random.seed(seed)
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+
+    def _save_checkpoint(self) -> Path:
+        """Write output_dir/checkpoint-<global_step> and prune old ones."""
+        output_dir = Path(self.args.output_dir)
+        path = output_dir / f"checkpoint-{self.global_step}"
+        path.mkdir(parents=True, exist_ok=True)
+        if self._last_saved_step != self.global_step:
+            self.model.save_pretrained(path)
+            self.tokenizer.save_pretrained(path)
+            self._last_saved_step = self.global_step
+        self._rotate_checkpoints(output_dir, self.args.save_total_limit)
+        return path
+
+    def _rotate_checkpoints(self, output_dir: Path, limit: int | None) -> None:
+        """Delete all but the newest limit checkpoints, keeping the best one."""
+        if limit is None or limit <= 0:
+            return
+        checkpoints = sorted(
+            (int(path.name.removeprefix("checkpoint-")), path)
+            for path in output_dir.glob("checkpoint-*")
+            if path.name.removeprefix("checkpoint-").isdigit() and path.is_dir()
+        )
+        newest = {path for _, path in checkpoints[-limit:]}
+        for _, path in checkpoints:
+            if path in newest or path == self.best_model_checkpoint:
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+
+    def _load_model_state(self, path: Path) -> None:
+        self.model = type(self.model).from_pretrained(path)
+
+    def _write_history(self, path: Path) -> None:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.history, f, indent=2)
