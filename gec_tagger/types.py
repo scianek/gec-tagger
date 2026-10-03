@@ -6,6 +6,7 @@ class EditSpan:
     token_index: int
     source_token: str
     tag: str
+    iteration: int = 0  # which correction pass (0-based) produced this edit
 
 
 @dataclass
