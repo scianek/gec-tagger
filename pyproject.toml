@@ -1,7 +1,7 @@
 [project]
-name = "gec_tagger"
+name = "gec-tagger"
 version = "0.1.0"
-description = "Add your description here"
+description = "Train and run edit-tag sequence-tagging models for grammatical error correction (tag, not rewrite)."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -18,11 +18,22 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 requires-python = ">=3.12"
-dependencies = ["torch>=2.6.0", "transformers==4.49.0"]
+dependencies = [
+    "torch>=2.6.0",
+    "transformers==4.49.0",
+    "tqdm>=4.66.0",
+]
 
 [project.urls]
 Repository = "https://github.com/scianek/gec-tagger"
 Issues = "https://github.com/scianek/gec-tagger/issues"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["gec_tagger"]
 
 [[tool.uv.index]]
 url = "https://download.pytorch.org/whl/cu124"

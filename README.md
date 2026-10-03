@@ -5,6 +5,17 @@ light heads that predict, per token, an edit tag (`$KEEP`, `$DELETE`,
 `$REPLACE_*`, `$APPEND_*`, `$TRANSFORM_*`) and a correct/incorrect signal. Tags
 are applied repeatedly until the sentence stops changing.
 
+## Install
+
+Requires Python 3.12+.
+
+Install with pip, or add it as a dependency:
+
+```bash
+pip install git+https://github.com/scianek/gec-tagger.git
+uv add git+https://github.com/scianek/gec-tagger.git
+```
+
 ## Inference
 
 From Python, load a checkpoint and correct a list of sentences:
