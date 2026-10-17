@@ -308,7 +308,9 @@ class Trainer:
         output_dir.mkdir(parents=True, exist_ok=True)
         self.model.save_pretrained(output_dir)
         self.tokenizer.save_pretrained(output_dir)
-        print(f"Done. Best eval loss: {self.best_eval_loss:.4f}")
+        if self.best_model_checkpoint is not None:
+            print(f"Done. Best eval loss: {self.best_eval_loss:.4f}")
+            print(f"Best checkpoint: {self.best_model_checkpoint}")
         print(f"Model: {output_dir}")
 
     def _evaluate(
