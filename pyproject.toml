@@ -22,6 +22,8 @@ dependencies = [
     "torch>=2.6.0",
     "transformers==4.49.0",
     "tqdm>=4.66.0",
+    "sentencepiece>=0.2.0",
+    "protobuf>=4.25.0",
 ]
 
 [project.urls]
