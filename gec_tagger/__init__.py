@@ -1,5 +1,6 @@
 from .align import align_tokens
 from .config import TaggerConfig
+from .corpora import read_m2, read_parallel_files, read_tsv
 from .dataset import TaggerDataset, load_dataset
 from .modeling import Tagger, TaggerOutput, TaggerPredictionOutput
 from .predictor import Predictor
@@ -28,4 +29,7 @@ __all__ = [
     "build_vocab_from_frequencies",
     "load_dataset",
     "load_vocab_from_labels_file",
+    "read_m2",
+    "read_parallel_files",
+    "read_tsv",
 ]
