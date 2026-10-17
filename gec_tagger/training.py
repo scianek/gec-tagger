@@ -13,6 +13,7 @@ import json
 import math
 import random
 import shutil
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -65,8 +66,12 @@ class TrainingArguments:
     best loss.
 
     overwrite_output_dir lets a run start in a directory that already holds
-    checkpoints, clearing them first. Without it, such a directory raises an
-    error.
+    checkpoints, clearing them first. Without it, or resume_from_checkpoint,
+    such a directory raises an error.
+
+    resume_from_checkpoint=True continues from the latest checkpoint-<step>.
+    None or False starts fresh, and a path resumes from that checkpoint.
+    train()'s argument overrides this field.
     """
 
     output_dir: PathLike
@@ -80,6 +85,8 @@ class TrainingArguments:
     eval_steps: int = 500
 
     load_best_model_at_end: bool = True
+
+    resume_from_checkpoint: bool | PathLike | None = None
 
     # The tagger's two-phase schedule.
     n_epochs: int = 10
@@ -189,14 +196,31 @@ class Trainer:
         self._last_saved_step: int | None = None
         self._stop_training = False
 
-    def train(self) -> dict[str, Any]:
+    def train(
+        self,
+        resume_from_checkpoint: bool | PathLike | None = None,
+    ) -> dict[str, Any]:
         """Run the full two-phase schedule and return a summary dict.
+
+        resume_from_checkpoint=True picks up the highest-numbered
+        checkpoint-<step> in output_dir. False starts fresh, and a path
+        resumes from that directory. None falls back to
+        TrainingArguments.resume_from_checkpoint. Asking to resume when there
+        is no checkpoint is an error. Model, optimizer, scheduler, scaler,
+        counters and RNG state are restored, and training restarts at the
+        epoch after the saved one.
 
         Saves land in output_dir/checkpoint-<global_step> at each
         save_strategy interval. With load_best_model_at_end the weights of the
         best checkpoint are loaded when training finishes, and the resulting
         model is written to output_dir itself.
         """
+        return self._train(resume_from_checkpoint)
+
+    def _train(
+        self,
+        resume_from_checkpoint: bool | PathLike | None,
+    ) -> dict[str, Any]:
         args = self.args
         self._seed_everything(args.seed)
         self.history = {"train": [], "eval": []}
@@ -208,9 +232,20 @@ class Trainer:
         self._stop_training = False
 
         output_dir = Path(args.output_dir)
-        self._prepare_output_dir(output_dir)
+        checkpoint = self._resolve_resume(resume_from_checkpoint)
+        self._prepare_output_dir(output_dir, checkpoint is not None)
         with open(output_dir / "training_args.json", "w", encoding="utf-8") as f:
             json.dump(asdict(args), f, indent=2, default=str)
+
+        trainer_state = None
+        if checkpoint is not None:
+            trainer_state = self._load_trainer_state(checkpoint)
+            self._load_model_state(checkpoint)
+            print(
+                f"Resuming from {checkpoint} (saved after epoch "
+                f"{int(trainer_state['epoch'])}, step "
+                f"{int(trainer_state['global_step'])})"
+            )
 
         train_loader = self._make_loader(self.train_dataset, shuffle=True)
         eval_loader = None
@@ -239,12 +274,55 @@ class Trainer:
             self.device.type, enabled=args.precision == "fp16"
         )
 
-        for epoch in range(args.n_epochs):
+        start_epoch = 0
+        batches_to_skip = 0
+        if trainer_state is not None:
+            optimizer.load_state_dict(trainer_state["optimizer"])
+            if lr_scheduler is not None and trainer_state["scheduler"] is not None:
+                lr_scheduler.load_state_dict(trainer_state["scheduler"])
+            scaler.load_state_dict(trainer_state["scaler"])
+            self.global_step = int(trainer_state["global_step"])
+            self.best_eval_loss = float(trainer_state["best_eval_loss"])
+            self.patience_counter = int(trainer_state["patience_counter"])
+            self.history = trainer_state["history"]
+            saved_best = trainer_state.get("best_model_checkpoint")
+            self.best_model_checkpoint = Path(saved_best) if saved_best else None
+            self._restore_rng(trainer_state["rng"])
+
+            # A step-strategy checkpoint can land mid-epoch. Resuming at the
+            # next epoch would drop the rest of this one.
+            #
+            # An epoch steps once per full accumulation group, so it ends after
+            # len(loader) // grad_accumulation steps rather than the rounded-up
+            # count the scheduler and progress bar use.
+            epoch_steps = max(len(train_loader) // args.grad_accumulation, 1)
+            saved_epoch = int(trainer_state["epoch"])
+            saved_step = int(trainer_state["global_step"])
+            steps_in_epoch = saved_step % epoch_steps
+            if steps_in_epoch == 0 and saved_step > 0:
+                start_epoch = saved_epoch + 1  # saved at the end of its epoch
+            else:
+                start_epoch = saved_epoch
+                batches_to_skip = steps_in_epoch * args.grad_accumulation
+
+            if start_epoch >= args.n_cold_epochs:
+                self.model.unfreeze_encoder()
+
+        if start_epoch >= args.n_epochs:
+            print(
+                f"Checkpoint already finished epoch {args.n_epochs}/"
+                f"{args.n_epochs}, nothing left to train"
+            )
+            return self._summary(output_dir)
+
+        for epoch in range(start_epoch, args.n_epochs):
             cold = epoch < args.n_cold_epochs
             if cold:
                 self.model.freeze_encoder()
                 self._set_lr(optimizer, args.cold_lr)
-            elif epoch == args.n_cold_epochs:
+            elif epoch == args.n_cold_epochs and batches_to_skip == 0:
+                # A mid-epoch resume already ran this transition. Repeating it
+                # would overwrite the learning rate the scheduler restored.
                 self.model.unfreeze_encoder()
                 self._set_lr(optimizer, args.lr)
                 self.patience_counter = 0
@@ -263,7 +341,9 @@ class Trainer:
                 epoch=epoch,
                 training=True,
                 eval_loader=eval_loader,
+                batches_to_skip=batches_to_skip,
             )
+            batches_to_skip = 0
             self.history["train"].append({"epoch": epoch, "phase": phase, **train_log})
             print(
                 f"[epoch {epoch}] train loss={train_log['loss']:.4f} "
@@ -273,11 +353,26 @@ class Trainer:
             stop = self._stop_training
             if eval_loader is not None and args.eval_strategy == "epoch":
                 eval_log = self._evaluate(eval_loader, epoch, autocast_dtype)
-                stop = self._track(eval_log, epoch=epoch, step=self.global_step,
-                                   cold=cold) or stop
+                stop = (
+                    self._track(
+                        eval_log,
+                        epoch=epoch,
+                        step=self.global_step,
+                        cold=cold,
+                        optimizer=optimizer,
+                        lr_scheduler=lr_scheduler,
+                        scaler=scaler,
+                    )
+                    or stop
+                )
 
             if args.save_strategy == "epoch" and self.global_step > 0:
-                self._save_checkpoint()
+                self._save_checkpoint(
+                    epoch=epoch,
+                    optimizer=optimizer,
+                    lr_scheduler=lr_scheduler,
+                    scaler=scaler,
+                )
             self._write_history(output_dir / "log.json")
 
             if stop:
@@ -308,10 +403,16 @@ class Trainer:
         output_dir.mkdir(parents=True, exist_ok=True)
         self.model.save_pretrained(output_dir)
         self.tokenizer.save_pretrained(output_dir)
+        self._write_state_json(output_dir, self._last_epoch())
         if self.best_model_checkpoint is not None:
             print(f"Done. Best eval loss: {self.best_eval_loss:.4f}")
             print(f"Best checkpoint: {self.best_model_checkpoint}")
         print(f"Model: {output_dir}")
+
+    def _last_epoch(self) -> int | None:
+        if not self.history["train"]:
+            return None
+        return int(self.history["train"][-1]["epoch"])
 
     def _evaluate(
         self,
@@ -348,6 +449,9 @@ class Trainer:
         epoch: int,
         step: int,
         cold: bool,
+        optimizer: torch.optim.Optimizer,
+        lr_scheduler,
+        scaler: GradScaler,
     ) -> bool:
         """Track one evaluation. True means training should stop.
 
@@ -364,7 +468,12 @@ class Trainer:
         if improved:
             self.best_eval_loss = eval_log["loss"]
             if args.save_strategy != "no":
-                self.best_model_checkpoint = self._save_checkpoint()
+                self.best_model_checkpoint = self._save_checkpoint(
+                    epoch=epoch,
+                    optimizer=optimizer,
+                    lr_scheduler=lr_scheduler,
+                    scaler=scaler,
+                )
                 print(
                     f"[{where}] new best eval loss ({self.best_eval_loss:.4f}), "
                     f"saved {self.best_model_checkpoint.name}"
@@ -390,11 +499,12 @@ class Trainer:
         )
         return True
 
-    def _prepare_output_dir(self, output_dir: Path) -> None:
-        """Refuse to reuse a directory that holds another run's checkpoints.
+    def _prepare_output_dir(self, output_dir: Path, resuming: bool) -> None:
+        """Refuse to reuse a directory whose checkpoints belong to another run.
 
-        Checkpoints are accepted only when overwrite_output_dir allows the
-        directory to be cleared.
+        A leftover checkpoint-<step> is what makes a fresh run look resumable,
+        so it is only accepted when resuming, or cleared when
+        overwrite_output_dir says the directory is expendable.
         """
         existing = (
             [
@@ -405,7 +515,7 @@ class Trainer:
             if output_dir.exists()
             else []
         )
-        if existing:
+        if existing and not resuming:
             if not self.args.overwrite_output_dir:
                 raise ValueError(
                     f"Output directory ({output_dir}) already exists and contains "
@@ -449,7 +559,14 @@ class Trainer:
         epoch: int,
         training: bool,
         eval_loader: DataLoader | None = None,
+        batches_to_skip: int = 0,
     ) -> dict[str, float]:
+        """One pass over loader: averaged metrics.
+
+        batches_to_skip fast-forwards a resumed run past the batches the
+        checkpoint already took an optimizer step on. They are skipped after
+        enumeration starts, so accumulation keeps its alignment.
+        """
         args = self.args
         cold = epoch < args.n_cold_epochs
         accum = args.grad_accumulation if training else 1
@@ -462,12 +579,16 @@ class Trainer:
             self.model.eval()
 
         progress = tqdm(
-            loader,
             total=len(loader),
             desc=f"epoch {epoch} [{'train' if training else 'eval'}]",
             leave=False,
         )
-        for step, batch in enumerate(progress):
+        if batches_to_skip:
+            # Advance in one call: ticking per batch corrupts rich's speed estimate.
+            progress.update(batches_to_skip)
+            progress.start_t = progress.last_print_t = time.monotonic()
+        for step, batch in enumerate(loader):
+            progress.update(1)
             batch = {
                 k: v.to(self.device, non_blocking=self.device.type == "cuda")
                 for k, v in batch.items()
@@ -503,7 +624,12 @@ class Trainer:
                         and self.global_step > 0
                         and self.global_step % args.save_steps == 0
                     ):
-                        self._save_checkpoint()
+                        self._save_checkpoint(
+                            epoch=epoch,
+                            optimizer=optimizer,
+                            lr_scheduler=lr_scheduler,
+                            scaler=scaler,
+                        )
 
                     if (
                         eval_loader is not None
@@ -519,6 +645,9 @@ class Trainer:
                             epoch=epoch,
                             step=self.global_step,
                             cold=cold,
+                            optimizer=optimizer,
+                            lr_scheduler=lr_scheduler,
+                            scaler=scaler,
                         ):
                             self._stop_training = True
                             break
@@ -574,7 +703,14 @@ class Trainer:
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
 
-    def _save_checkpoint(self) -> Path:
+    def _save_checkpoint(
+        self,
+        *,
+        epoch: int,
+        optimizer: torch.optim.Optimizer,
+        lr_scheduler,
+        scaler: GradScaler,
+    ) -> Path:
         """Write output_dir/checkpoint-<global_step> and prune old ones."""
         output_dir = Path(self.args.output_dir)
         path = output_dir / f"checkpoint-{self.global_step}"
@@ -583,6 +719,7 @@ class Trainer:
             self.model.save_pretrained(path)
             self.tokenizer.save_pretrained(path)
             self._last_saved_step = self.global_step
+        self._save_trainer_state(path, optimizer, lr_scheduler, scaler, epoch)
         self._rotate_checkpoints(output_dir, self.args.save_total_limit)
         return path
 
@@ -601,8 +738,123 @@ class Trainer:
                 continue
             shutil.rmtree(path, ignore_errors=True)
 
+    def _save_trainer_state(
+        self,
+        path: Path,
+        optimizer: torch.optim.Optimizer,
+        lr_scheduler,
+        scaler: GradScaler,
+        epoch: int,
+    ) -> None:
+        state = {
+            "version": 2,
+            "epoch": epoch,
+            "global_step": self.global_step,
+            "best_eval_loss": self.best_eval_loss,
+            "best_model_checkpoint": (
+                None
+                if self.best_model_checkpoint is None
+                else str(self.best_model_checkpoint)
+            ),
+            "patience_counter": self.patience_counter,
+            "history": self.history,
+            "optimizer": optimizer.state_dict(),
+            "scheduler": None if lr_scheduler is None else lr_scheduler.state_dict(),
+            "scaler": scaler.state_dict(),
+            "rng": {
+                "python": random.getstate(),
+                "torch": torch.get_rng_state(),
+                "cuda": (
+                    torch.cuda.get_rng_state_all()
+                    if torch.cuda.is_available()
+                    else []
+                ),
+            },
+        }
+        torch.save(state, path / "trainer_state.pt")
+        self._write_state_json(path, epoch)
+
+    def _write_state_json(self, path: Path, epoch: int | None) -> None:
+        state = {
+            "global_step": self.global_step,
+            "epoch": epoch,
+            "best_metric_value": (
+                self.best_eval_loss if math.isfinite(self.best_eval_loss) else None
+            ),
+            "best_model_checkpoint": (
+                None
+                if self.best_model_checkpoint is None
+                else str(self.best_model_checkpoint)
+            ),
+            "eval_history": self.history["eval"],
+        }
+        with open(path / "trainer_state.json", "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+
+    @staticmethod
+    def _load_trainer_state(path: Path) -> dict[str, Any]:
+        if not path.exists():
+            raise ValueError(f"checkpoint not found: {path}")
+        state_path = path / "trainer_state.pt"
+        if not state_path.exists():
+            raise ValueError(
+                f"{path} has no trainer_state.pt; resume from a checkpoint-N "
+                "directory written by this Trainer"
+            )
+        state = torch.load(state_path, map_location="cpu", weights_only=True)
+        if state.get("version") not in (1, 2):
+            raise ValueError(
+                f"unsupported trainer state version in {state_path}: "
+                f"{state.get('version')}"
+            )
+        return state
+
+    def _resolve_resume(
+        self, resume_from_checkpoint: bool | PathLike | None
+    ) -> Path | None:
+        """Checkpoint directory to resume from, or None for a fresh run.
+
+        True means the newest checkpoint in output_dir, and raises if there is
+        none.
+        """
+        requested = (
+            self.args.resume_from_checkpoint
+            if resume_from_checkpoint is None
+            else resume_from_checkpoint
+        )
+        if requested is None or requested is False:
+            return None
+        if requested is True:
+            return self._find_last_checkpoint(Path(self.args.output_dir))
+        path = Path(requested)
+        if not path.exists():
+            raise ValueError(f"checkpoint not found: {path}")
+        return path
+
+    @staticmethod
+    def _find_last_checkpoint(output_dir: Path) -> Path:
+        """The highest-numbered checkpoint-<step> directory in output_dir."""
+        checkpoints = [
+            (int(path.name.removeprefix("checkpoint-")), path)
+            for path in output_dir.glob("checkpoint-*")
+            if path.name.removeprefix("checkpoint-").isdigit() and path.is_dir()
+        ]
+        if not checkpoints:
+            raise ValueError(
+                "resume_from_checkpoint=True, but no checkpoint-* directory "
+                f"was found in {output_dir}"
+            )
+        return max(checkpoints)[1]
+
     def _load_model_state(self, path: Path) -> None:
         self.model = type(self.model).from_pretrained(path)
+
+    @staticmethod
+    def _restore_rng(rng: dict[str, Any]) -> None:
+        random.setstate(rng["python"])
+        torch.set_rng_state(rng["torch"])
+        if torch.cuda.is_available() and rng.get("cuda"):
+            torch.cuda.set_rng_state_all(rng["cuda"])
 
     def _write_history(self, path: Path) -> None:
         with open(path, "w", encoding="utf-8") as f:

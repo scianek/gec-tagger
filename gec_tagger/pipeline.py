@@ -70,6 +70,18 @@ def _emit_tagged(buffer: list, out: TextIO) -> int:
     return kept
 
 
+def _notice(message: str) -> None:
+    print(f"· {message}")
+
+
+def _reusing_tagged(path: Path, resuming: bool) -> bool:
+    """Whether a resumed run can reuse its existing tagged file.
+
+    The file holds the labels its vocabulary was built from.
+    """
+    return resuming and path.is_file() and path.stat().st_size > 0
+
+
 def _write_tagged(
     pairs: Pairs,
     path: Path,
@@ -101,10 +113,42 @@ def _resolve_precision(precision: str, device: str) -> str:
     return "bf16" if torch.cuda.is_bf16_supported() else "fp16"
 
 
+# Pipeline names that predate the TrainingArguments fields they set.
+_ALIASES = {"epochs": "n_epochs", "cold_epochs": "n_cold_epochs"}
+
+
+def _training_arguments(
+    output_dir: Path,
+    args: TrainingArguments | None,
+    kwargs: dict[str, Any],
+) -> TrainingArguments:
+    if args is not None:
+        if kwargs:
+            raise TypeError(
+                "training settings belong in the TrainingArguments instance, "
+                f"not alongside it: {sorted(kwargs)}"
+            )
+        args.output_dir = output_dir
+        return args
+
+    kwargs = dict(kwargs)
+    for alias, field in _ALIASES.items():
+        if alias not in kwargs:
+            continue
+        if field in kwargs:
+            raise TypeError(f"pass either {alias} or {field}, not both")
+        kwargs[field] = kwargs.pop(alias)
+    # eval_steps used to mean 0 = once per epoch.
+    if "eval_steps" in kwargs and "eval_strategy" not in kwargs:
+        kwargs["eval_strategy"] = "steps" if kwargs["eval_steps"] else "epoch"
+    return TrainingArguments(output_dir=output_dir, **kwargs)
+
+
 def train_tagger(
     train: Pairs,
     output_dir: PathLike,
     valid: Pairs | None = None,
+    args: TrainingArguments | None = None,
     *,
     base_model: str = "roberta-base",
     max_length: int = 128,
@@ -112,42 +156,33 @@ def train_tagger(
     min_freq: int = 1,
     skip_equal: bool = False,
     lazy: bool = False,
-    epochs: int = 3,
-    cold_epochs: int = 1,
-    batch_size: int = 16,
-    grad_accumulation: int = 1,
-    lr: float = 1e-5,
-    cold_lr: float = 1e-3,
-    scheduler: str = "linear",
-    warmup_steps: int = 500,
-    weight_decay: float = 0.0,
-    max_grad_norm: float = 1.0,
     label_smoothing: float = 0.0,
     p_dropout: float = 0.0,
-    eval_steps: int = 0,
-    early_stopping_patience: int = 0,
-    precision: str = "auto",
-    device: str | None = None,
-    num_workers: int = 0,
-    log_every: int = 100,
-    gradient_checkpointing: bool = False,
-    seed: int = 42,
+    **kwargs: Any,
 ) -> TrainResult:
     """Tag, index and train on the given pairs.
 
     Inputs are whitespace-tokenized sentences, and any iterable works, so a
-    generator keeps memory bounded. With valid pairs, saves are
-    output_dir/checkpoint-<step> directories, and the model of the best one is
-    left in output_dir itself when training ends.
+    generator keeps memory bounded. The training settings are either a ready
+    TrainingArguments in args or keyword arguments forwarded to it, so
+    ``epochs=3`` and ``save_strategy="steps"`` both work here. With valid pairs,
+    checkpoints are output_dir/checkpoint-<step> directories, and
+    load_best_model_at_end leaves the best model in output_dir.
 
     skip_equal drops unchanged pairs, which are what teach $KEEP.
 
     lazy=True aligns the labels without holding the tokenized corpus in
     memory, so each item is tokenized once more as it is read.
 
-    eval_steps > 0 evaluates every N optimizer steps instead of once per
-    epoch. early_stopping_patience stops the warm phase once validation loss
-    has not improved for that many evaluations. 0 disables it.
+    save_strategy and eval_strategy accept "no", "epoch" or "steps", and
+    save_total_limit caps the number kept. early_stopping_patience stops the
+    warm phase after that many evaluations without a new best. 0 disables it.
+
+    resume_from_checkpoint=True continues from the latest checkpoint-N in
+    output_dir, and raises if there is none. False starts fresh, and a path
+    resumes from that directory. Model, optimizer, scheduler, scaler and
+    counter state are restored, and a mid-epoch checkpoint continues from
+    the batch it stopped on. Tagged files from the earlier run are reused.
     """
     output_dir = Path(output_dir)
     data_dir = output_dir / "data"
@@ -155,8 +190,17 @@ def train_tagger(
 
     tokenizer = _build_tokenizer(base_model)
 
+    requested_resume = (
+        args.resume_from_checkpoint
+        if args is not None
+        else kwargs.get("resume_from_checkpoint")
+    )
+    resuming = bool(requested_resume)
+
     train_tagged = data_dir / "train.tagged"
-    if _write_tagged(train, train_tagged, skip_equal) == 0:
+    if _reusing_tagged(train_tagged, resuming):
+        _notice(f"Reusing existing tagged training file: {train_tagged}")
+    elif _write_tagged(train, train_tagged, skip_equal) == 0:
         raise ValueError(
             "No training pairs survived alignment and round-trip verification."
         )
@@ -167,7 +211,9 @@ def train_tagger(
     valid_ds = None
     if valid is not None:
         valid_tagged = data_dir / "valid.tagged"
-        if _write_tagged(valid, valid_tagged, skip_equal) == 0:
+        if _reusing_tagged(valid_tagged, resuming):
+            _notice(f"Reusing existing tagged validation file: {valid_tagged}")
+        elif _write_tagged(valid, valid_tagged, skip_equal) == 0:
             raise ValueError(
                 "No validation pairs survived alignment and round-trip verification."
             )
@@ -196,36 +242,22 @@ def train_tagger(
     )
     model = Tagger.from_base_encoder(base_model, tagger_config)
 
-    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    precision = _resolve_precision(precision, device)
+    if args is None:
+        device = kwargs.pop("device", None) or (
+            "cuda" if torch.cuda.is_available() else "cpu"
+        )
+        kwargs["device"] = device
+        kwargs["precision"] = _resolve_precision(
+            kwargs.pop("precision", "auto"), device
+        )
+    train_args = _training_arguments(output_dir, args, kwargs)
 
     trainer = Trainer(
         model=model,
         tokenizer=tokenizer,
         train_dataset=train_ds,
         eval_dataset=valid_ds,
-        args=TrainingArguments(
-            output_dir=output_dir,
-            n_epochs=epochs,
-            n_cold_epochs=cold_epochs,
-            batch_size=batch_size,
-            grad_accumulation=grad_accumulation,
-            lr=lr,
-            cold_lr=cold_lr,
-            scheduler=scheduler,
-            warmup_steps=warmup_steps,
-            weight_decay=weight_decay,
-            max_grad_norm=max_grad_norm,
-            eval_strategy="steps" if eval_steps else "epoch",
-            eval_steps=eval_steps,
-            early_stopping_patience=early_stopping_patience,
-            num_workers=num_workers,
-            log_every=log_every,
-            gradient_checkpointing=gradient_checkpointing,
-            precision=precision,
-            device=device,
-            seed=seed,
-        ),
+        args=train_args,
     )
     summary = trainer.train()
 
