@@ -37,6 +37,36 @@ sentence.
 `keep_confidence` biases predictions toward precision, and `min_error_prob`
 skips sentences the detector is unsure about.
 
+## Training
+
+From Python:
+
+```python
+from gec_tagger import read_tsv, train_tagger
+
+result = train_tagger(
+    train=read_tsv("data/train.tsv"), output_dir="runs/exp1", epochs=3
+)
+predictor = result.predictor()
+```
+
+`train` and `valid` take any iterable of `(source, target)` pairs, so the corpus
+can stay out of memory. `base_model` is an encoder-only Hub checkpoint (`bert`,
+`roberta`, `deberta-v3`, `modernbert`, ...).
+
+`gec_tagger.corpora` reads M2 (CoNLL-2014, BEA-2019), two-column TSV and
+parallel text.
+
+Training freezes the encoder for `cold_epochs` and then unfreezes it. Pairs
+whose tags cannot reproduce the target are dropped, unless `verify=False`.
+
+Checkpoints follow the HuggingFace layout (`checkpoint-<step>`), saving the
+model, tokenizer and trainer state. The best checkpoint is saved to
+`output_dir`, with early stopping controlled via `early_stopping_patience`.
+
+Settings not listed here pass through to `TrainingArguments`, including
+`save_total_limit`, gradient accumulation and gradient checkpointing.
+
 ## License
 
 Released under the MIT license. See [LICENSE](LICENSE).

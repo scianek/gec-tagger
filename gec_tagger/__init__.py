@@ -3,6 +3,7 @@ from .config import TaggerConfig
 from .corpora import read_m2, read_parallel_files, read_tsv
 from .dataset import TaggerDataset, load_dataset
 from .modeling import Tagger, TaggerOutput, TaggerPredictionOutput
+from .pipeline import TrainResult, train_tagger
 from .predictor import Predictor
 from .training import Trainer, TrainingArguments
 from .types import CorrectionResult, EditSpan, IterationState
@@ -22,6 +23,7 @@ __all__ = [
     "TaggerDataset",
     "TaggerOutput",
     "TaggerPredictionOutput",
+    "TrainResult",
     "Trainer",
     "TrainingArguments",
     "VocabConfig",
@@ -32,4 +34,5 @@ __all__ = [
     "read_m2",
     "read_parallel_files",
     "read_tsv",
+    "train_tagger",
 ]
