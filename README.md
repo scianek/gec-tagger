@@ -61,8 +61,9 @@ Training freezes the encoder for `cold_epochs` and then unfreezes it. Pairs
 whose tags cannot reproduce the target are dropped, unless `verify=False`.
 
 Checkpoints follow the HuggingFace layout (`checkpoint-<step>`), saving the
-model, tokenizer and trainer state. The best checkpoint is saved to
-`output_dir`, with early stopping controlled via `early_stopping_patience`.
+model, tokenizer and trainer state. The best checkpoint is saved to `output_dir`
+based on `metric_for_best_model` (`loss`, `accuracy`, `accuracy_d` or `f05`),
+with early stopping controlled via `early_stopping_patience`.
 
 Settings not listed here pass through to `TrainingArguments`, including
 `save_total_limit`, gradient accumulation and gradient checkpointing.

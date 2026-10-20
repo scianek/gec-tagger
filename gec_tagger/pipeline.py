@@ -168,7 +168,10 @@ def train_tagger(
     TrainingArguments in args or keyword arguments forwarded to it, so
     ``epochs=3`` and ``save_strategy="steps"`` both work here. With valid pairs,
     checkpoints are output_dir/checkpoint-<step> directories, and
-    load_best_model_at_end leaves the best model in output_dir.
+    load_best_model_at_end leaves the best-scoring model in output_dir.
+
+    The score is metric_for_best_model: "loss", "accuracy", "accuracy_d" or
+    "f05", the edit-level F0.5 GEC is judged by.
 
     skip_equal drops unchanged pairs, which are what teach $KEEP.
 
@@ -177,7 +180,8 @@ def train_tagger(
 
     save_strategy and eval_strategy accept "no", "epoch" or "steps", and
     save_total_limit caps the number kept. early_stopping_patience stops the
-    warm phase after that many evaluations without a new best. 0 disables it.
+    warm phase after that many evaluations without a new best. 0 disables
+    it.
 
     verbose=True shows the library logs and warnings that training otherwise
     hides, including the ones emitted while the tokenizer and model load.

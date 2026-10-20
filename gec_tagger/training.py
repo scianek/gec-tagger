@@ -21,6 +21,7 @@ from torch.amp import GradScaler  # pyright: ignore[reportPrivateImportUsage]
 from torch.utils.data import DataLoader
 from transformers import get_scheduler
 
+from .metrics import GREATER_IS_BETTER, EditCounts, edit_counts, edits_from_tags
 from .modeling import Tagger, _move_to_device
 from .progress import TrainingUI, quiet
 
@@ -49,17 +50,17 @@ _STRATEGIES = ("no", "epoch", "steps")
 class TrainingArguments:
     """Hyperparameters for Trainer. Label smoothing lives on TaggerConfig.
 
-    Saving follows transformers.TrainingArguments: checkpoints are
-    output_dir/checkpoint-<global_step> directories written at each
-    save_strategy interval ("no", "epoch" or "steps"), and save_total_limit
-    prunes the oldest ones. The checkpoint holding the best validation loss is
-    remembered as best_model_checkpoint rather than being written to a
-    separate directory.
+    metric_for_best_model names the score "best" refers to: "loss",
+    "accuracy", "accuracy_d", or "f05", an exact-span edit F0.5 over the tag
+    vocabulary (not the ERRANT or MaxMatch score a benchmark reports).
 
-    eval_strategy picks when validation runs, and load_best_model_at_end
-    reloads the best checkpoint's weights once training finishes and writes
-    that model to output_dir. Early stopping counts evaluations without a new
-    best loss.
+    eval_strategy picks when validation runs, and metric_for_best_model names
+    the score "best" refers to: "loss", "accuracy", "accuracy_d" or "f05",
+    the edit-level F0.5 GEC is judged by. greater_is_better overrides the
+    direction inferred from the metric. load_best_model_at_end reloads the
+    best checkpoint's weights once training finishes and writes that model to
+    output_dir. Early stopping counts evaluations without a new best on the
+    same score.
 
     overwrite_output_dir lets a fresh run reuse a directory that already
     holds checkpoints, clearing them first. Without it, or
@@ -83,6 +84,8 @@ class TrainingArguments:
     eval_strategy: str = "epoch"
     eval_steps: int = 500
 
+    metric_for_best_model: str = "loss"
+    greater_is_better: bool | None = None
     load_best_model_at_end: bool = True
 
     resume_from_checkpoint: bool | PathLike | None = None
@@ -122,6 +125,13 @@ class TrainingArguments:
             raise ValueError(f"save_steps must be at least 1, got {self.save_steps}")
         if self.eval_strategy == "steps" and self.eval_steps < 1:
             raise ValueError(f"eval_steps must be at least 1, got {self.eval_steps}")
+        if self.metric_for_best_model not in GREATER_IS_BETTER:
+            raise ValueError(
+                "metric_for_best_model must be one of "
+                f"{sorted(GREATER_IS_BETTER)}, got {self.metric_for_best_model!r}"
+            )
+        if self.greater_is_better is None:
+            self.greater_is_better = GREATER_IS_BETTER[self.metric_for_best_model]
         if self.load_best_model_at_end:
             if self.save_strategy != self.eval_strategy:
                 raise ValueError(
@@ -190,6 +200,7 @@ class Trainer:
 
         self.ui = TrainingUI(verbose=self.args.verbose)
         self.history: dict[str, list] = {"train": [], "eval": []}
+        self.best_score: float = self._initial_score()
         self.best_eval_loss: float = float("inf")
         self.best_model_checkpoint: Path | None = None
         self.global_step = 0
@@ -218,6 +229,8 @@ class Trainer:
             epochs_trained=summary["epochs_trained"],
             n_epochs=self.args.n_epochs,
             best_eval_loss=self.best_eval_loss,
+            metric=self.args.metric_for_best_model,
+            best_score=self.best_score,
             best_checkpoint=self.best_model_checkpoint,
         )
         return summary
@@ -229,6 +242,7 @@ class Trainer:
         args = self.args
         self._seed_everything(args.seed)
         self.history = {"train": [], "eval": []}
+        self.best_score = self._initial_score()
         self.best_eval_loss = float("inf")
         self.best_model_checkpoint = None
         self.global_step = 0
@@ -237,6 +251,7 @@ class Trainer:
         self._stop_training = False
 
         output_dir = Path(args.output_dir)
+        self._check_metric()
         checkpoint = self._resolve_resume(resume_from_checkpoint)
         self._prepare_output_dir(output_dir, checkpoint is not None)
         with open(output_dir / "training_args.json", "w", encoding="utf-8") as f:
@@ -288,6 +303,17 @@ class Trainer:
             scaler.load_state_dict(trainer_state["scaler"])
             self.global_step = int(trainer_state["global_step"])
             self.best_eval_loss = float(trainer_state["best_eval_loss"])
+            saved_metric = trainer_state.get("metric", "loss")
+            if saved_metric == args.metric_for_best_model:
+                self.best_score = float(
+                    trainer_state.get("best_score", trainer_state["best_eval_loss"])
+                )
+            else:
+                # The old best is for a different metric, so it can't be compared.
+                self.ui.notice(
+                    f"checkpoint selected on {saved_metric} · "
+                    f"best {args.metric_for_best_model} restarts from here"
+                )
             self.patience_counter = int(trainer_state["patience_counter"])
             self.history = trainer_state["history"]
             saved_best = trainer_state.get("best_model_checkpoint")
@@ -385,7 +411,7 @@ class Trainer:
             if stop:
                 break
 
-        self._finish(output_dir, optimizer, lr_scheduler, scaler)
+        self._finish(output_dir)
         return self._summary(output_dir)
 
     def _summary(self, output_dir: Path) -> dict[str, Any]:
@@ -394,6 +420,8 @@ class Trainer:
             "n_epochs": self.args.n_epochs,
             "epochs_trained": len(self.history["train"]),
             "best_eval_loss": self.best_eval_loss,
+            "metric_for_best_model": self.args.metric_for_best_model,
+            "best_score": self.best_score,
             "best_model_checkpoint": (
                 None
                 if self.best_model_checkpoint is None
@@ -401,13 +429,7 @@ class Trainer:
             ),
         }
 
-    def _finish(
-        self,
-        output_dir: Path,
-        optimizer: torch.optim.Optimizer,
-        lr_scheduler,
-        scaler: GradScaler,
-    ) -> None:
+    def _finish(self, output_dir: Path) -> None:
         """Leave a loadable model in output_dir, best weights when enabled."""
         if self.args.load_best_model_at_end and self.best_model_checkpoint is not None:
             self._load_model_state(self.best_model_checkpoint)
@@ -422,6 +444,29 @@ class Trainer:
         if not self.history["train"]:
             return None
         return int(self.history["train"][-1]["epoch"])
+
+    def _initial_score(self) -> float:
+        if self.args.greater_is_better:
+            return float("-inf")
+        return float("inf")
+
+    def _is_improvement(self, log: dict[str, float]) -> bool:
+        value = log.get(self.args.metric_for_best_model)
+        if value is None:
+            return False
+        if self.args.greater_is_better:
+            return value > self.best_score
+        return value < self.best_score
+
+    def _check_metric(self) -> None:
+        """F0.5 is scored against gold tags, which only TaggerDataset keeps."""
+        if self.args.metric_for_best_model != "f05":
+            return
+        if self.eval_dataset is None or not hasattr(self.eval_dataset, "gold_tags"):
+            raise ValueError(
+                "metric_for_best_model='f05' needs an eval_dataset built by "
+                "load_dataset(), so the gold tags can be recovered"
+            )
 
     def _evaluate(
         self,
@@ -438,6 +483,7 @@ class Trainer:
             autocast_dtype=autocast_dtype,
             epoch=epoch,
             training=False,
+            gold_dataset=self.eval_dataset,
         )
         entry: dict[str, float] = {"epoch": epoch}
         if step is not None:
@@ -471,8 +517,9 @@ class Trainer:
             if args.eval_strategy == "epoch"
             else f"step {step}"
         )
-        improved = not cold and eval_log["loss"] < self.best_eval_loss
+        improved = not cold and self._is_improvement(eval_log)
         if improved:
+            self.best_score = eval_log[args.metric_for_best_model]
             self.best_eval_loss = eval_log["loss"]
             if args.save_strategy != "no":
                 self.best_model_checkpoint = self._save_checkpoint(
@@ -483,7 +530,8 @@ class Trainer:
                 )
                 self.ui.improved(
                     where=where,
-                    value=self.best_eval_loss,
+                    metric=args.metric_for_best_model,
+                    value=self.best_score,
                     checkpoint=self.best_model_checkpoint,
                 )
         if cold:
@@ -568,6 +616,7 @@ class Trainer:
         if self.eval_dataset is None:
             raise ValueError("evaluate() requires an eval_dataset")
         eval_loader = self._make_loader(self.eval_dataset, shuffle=False)
+        self._check_metric()
         with quiet(self.args.verbose), self.ui:
             metrics, _ = self._run_epoch(
                 loader=eval_loader,
@@ -577,6 +626,7 @@ class Trainer:
                 autocast_dtype=_PRECISION_DTYPES.get(self.args.precision),
                 epoch=0,
                 training=False,
+                gold_dataset=self.eval_dataset,
                 label="evaluate",
             )
         return metrics
@@ -601,19 +651,24 @@ class Trainer:
         training: bool,
         eval_loader: DataLoader | None = None,
         label: str | None = None,
+        gold_dataset=None,
         batches_to_skip: int = 0,
     ) -> tuple[dict[str, float], float]:
         """One pass over loader: averaged metrics plus seconds spent.
 
-        batches_to_skip fast-forwards a resumed run past the batches the
-        checkpoint already took an optimizer step on. They are skipped after
-        enumeration starts, so accumulation keeps its alignment.
+        gold_dataset is the TaggerDataset behind loader. When given, eval also
+        scores edit-level F0.5 against its gold tags.
         """
         args = self.args
         cold = epoch < args.n_cold_epochs
         accum = args.grad_accumulation if training else 1
         totals = {"loss": 0.0, "accuracy": 0.0, "accuracy_d": 0.0}
         n_batches = 0
+        can_score_edits = gold_dataset is not None and hasattr(
+            gold_dataset, "gold_tags"
+        )
+        counts = EditCounts() if can_score_edits else None
+        row = 0
 
         if training:
             self.model.train()
@@ -700,6 +755,10 @@ class Trainer:
             totals["accuracy_d"] += outputs.accuracy_d.item()
             n_batches += 1
 
+            if counts is not None:
+                counts += self._f05_counts(batch, outputs, gold_dataset, row)
+            row += len(batch["input_ids"])
+
             if (
                 args.log_every == 0
                 or step == 0  # a bar without numbers looks stuck
@@ -726,7 +785,24 @@ class Trainer:
             optimizer.zero_grad(set_to_none=True)
 
         log = {k: v / max(n_batches, 1) for k, v in totals.items()}
+        if counts is not None:
+            log["f05"] = counts.f_beta(0.5)
         return log, self.ui.finish(task)
+
+    def _f05_counts(self, batch, outputs, gold_dataset, row: int) -> EditCounts:
+        """Edit matches for one eval batch, by plain argmax."""
+        pred_ids = outputs.logits_labels.argmax(dim=-1)
+        id2label = self.model.config.id2label
+        counts = EditCounts()
+        for offset in range(len(batch["input_ids"])):
+            tokens, gold_tags = gold_dataset.gold_tags(row + offset)
+            slots = batch["word_masks"][offset].nonzero(as_tuple=True)[0]
+            pred_tags = [id2label[int(pred_ids[offset, slot])] for slot in slots]
+            counts += edit_counts(
+                edits_from_tags(tokens, gold_tags),
+                edits_from_tags(tokens, pred_tags[: len(tokens)]),
+            )
+        return counts
 
     def _build_optimizer(self) -> torch.optim.Optimizer:
         """Built before the encoder unfreezes, so frozen params are in it too."""
@@ -804,6 +880,8 @@ class Trainer:
             "epoch": epoch,
             "global_step": self.global_step,
             "best_eval_loss": self.best_eval_loss,
+            "best_score": self.best_score,
+            "metric": self.args.metric_for_best_model,
             "best_model_checkpoint": (
                 None
                 if self.best_model_checkpoint is None
@@ -831,8 +909,9 @@ class Trainer:
         state = {
             "global_step": self.global_step,
             "epoch": epoch,
+            "best_metric": self.args.metric_for_best_model,
             "best_metric_value": (
-                self.best_eval_loss if math.isfinite(self.best_eval_loss) else None
+                self.best_score if math.isfinite(self.best_score) else None
             ),
             "best_model_checkpoint": (
                 None

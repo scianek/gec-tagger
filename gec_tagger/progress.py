@@ -167,21 +167,24 @@ class TrainingUI:
         step: int | None = None,
     ) -> None:
         where = f"step {step}" if step is not None else f"epoch {epoch}/{n_epochs}"
+        edits = f" · f0.5 {log['f05']:.4f}" if "f05" in log else ""
         self.console.print(
             f"[cyan]◇[/cyan] eval {where} · "
             f"loss [bold]{log['loss']:.4f}[/bold] · "
-            f"acc {log['accuracy']:.1%} · acc_d {log['accuracy_d']:.1%}"
+            f"acc {log['accuracy']:.1%} · acc_d {log['accuracy_d']:.1%}{edits}"
         )
 
     def improved(
         self,
         *,
         where: str,
+        metric: str,
         value: float,
         checkpoint: Path,
     ) -> None:
+        name = "eval loss" if metric == "loss" else metric
         self.console.print(
-            f"[green]★[/green] new best eval loss {value:.4f} at {where} → {checkpoint}"
+            f"[green]★[/green] new best {name} {value:.4f} at {where} → {checkpoint}"
         )
 
     def patience(self, *, where: str, count: int, limit: int) -> None:
@@ -213,6 +216,8 @@ class TrainingUI:
         epochs_trained: int,
         n_epochs: int,
         best_eval_loss: float,
+        metric: str = "loss",
+        best_score: float = float("-inf"),
         best_checkpoint: Path | None = None,
     ) -> None:
         table = Table.grid(padding=(0, 2))
@@ -220,7 +225,10 @@ class TrainingUI:
         table.add_column()
         table.add_row("epochs", f"{epochs_trained}/{n_epochs}")
         if best_checkpoint is not None:
-            table.add_row("best eval loss", f"{best_eval_loss:.4f}")
+            name = "eval loss" if metric == "loss" else metric
+            table.add_row(f"best {name}", f"{best_score:.4f}")
+            if metric != "loss":
+                table.add_row("eval loss", f"{best_eval_loss:.4f}")
             table.add_row("best checkpoint", str(best_checkpoint))
         table.add_row("model", str(output_dir))
         self.console.print(
