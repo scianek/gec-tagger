@@ -67,6 +67,9 @@ model, tokenizer and trainer state. The best checkpoint is saved to
 Settings not listed here pass through to `TrainingArguments`, including
 `save_total_limit`, gradient accumulation and gradient checkpointing.
 
+Training renders `rich` progress bars. `verbose=True` shows warnings that are
+otherwise hidden.
+
 ## License
 
 Released under the MIT license. See [LICENSE](LICENSE).
