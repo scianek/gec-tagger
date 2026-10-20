@@ -5,8 +5,9 @@ from pathlib import Path
 from typing import cast
 
 import torch
+from rich.console import Console
+from rich.progress import track
 from torch.utils.data import Dataset
-from tqdm import tqdm
 from transformers import PreTrainedTokenizerBase
 
 from .vocab import VocabConfig
@@ -133,7 +134,14 @@ def align_labels_to_subwords(
     input_ids_batches: list[torch.Tensor] = []
     attention_mask_batches: list[torch.Tensor] = []
 
-    for batch_start in tqdm(range(0, len(srcs), batch_size)):
+    console = Console(highlight=False)
+    for batch_start in track(
+        range(0, len(srcs), batch_size),
+        description="aligning subwords",
+        console=console,
+        transient=True,
+        disable=not console.is_terminal,
+    ):
         batch_srcs = srcs[batch_start : batch_start + batch_size]
         batch_wlabels = word_labels[batch_start : batch_start + batch_size]
 

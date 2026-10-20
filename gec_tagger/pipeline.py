@@ -18,6 +18,7 @@ from .dataset import load_dataset
 from .modeling import Tagger
 from .predictor import Predictor
 from .preprocessing import preprocess_parallel_corpus
+from .progress import quiet
 from .training import Trainer, TrainingArguments
 from .vocab import VocabConfig, build_vocab_from_frequencies
 
@@ -178,6 +179,9 @@ def train_tagger(
     save_total_limit caps the number kept. early_stopping_patience stops the
     warm phase after that many evaluations without a new best. 0 disables it.
 
+    verbose=True shows the library logs and warnings that training otherwise
+    hides, including the ones emitted while the tokenizer and model load.
+
     resume_from_checkpoint=True continues from the latest checkpoint-N in
     output_dir, and raises if there is none. False starts fresh, and a path
     resumes from that directory. Model, optimizer, scheduler, scaler and
@@ -187,8 +191,10 @@ def train_tagger(
     output_dir = Path(output_dir)
     data_dir = output_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
+    verbose = bool(kwargs.get("verbose", args.verbose if args is not None else False))
 
-    tokenizer = _build_tokenizer(base_model)
+    with quiet(verbose):
+        tokenizer = _build_tokenizer(base_model)
 
     requested_resume = (
         args.resume_from_checkpoint
@@ -240,7 +246,8 @@ def train_tagger(
         label_smoothing=label_smoothing,
         p_dropout=p_dropout,
     )
-    model = Tagger.from_base_encoder(base_model, tagger_config)
+    with quiet(verbose):
+        model = Tagger.from_base_encoder(base_model, tagger_config)
 
     if args is None:
         device = kwargs.pop("device", None) or (
