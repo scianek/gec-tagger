@@ -20,6 +20,9 @@ class TaggerDataset(Dataset):
 
     Pass input_ids/attention_mask to reuse an earlier tokenization. Without
     them every item is tokenized on the fly.
+
+    gold_tags() recovers string tags after encoding and keeps the id-to-tag
+    map instead of a second copy of the labels.
     """
 
     def __init__(
@@ -44,6 +47,7 @@ class TaggerDataset(Dataset):
         self.max_length = max_length
         self.input_ids = input_ids
         self.attention_mask = attention_mask
+        self.id2label: dict[int, str] | None = None
         self._encoded = False
 
     def __len__(self) -> int:
@@ -82,7 +86,19 @@ class TaggerDataset(Dataset):
         self.d_labels = [
             [vocab.d_label2id[str(label)] for label in seq] for seq in self.d_labels
         ]
+        self.id2label = {label_id: label for label, label_id in vocab.label2id.items()}
         self._encoded = True
+
+    def gold_tags(self, idx: int) -> tuple[list[str], list[str]]:
+        """Source tokens (with the leading $START) and the gold tag at each
+        word position. Truncation leaves srcs longer than the supervised
+        positions, so the tokens are cut to match the tags."""
+        assert self._encoded and self.id2label is not None, (
+            "Call encode_labels(vocab) before reading gold tags."
+        )
+        positions = [i for i, mask in enumerate(self.word_masks[idx]) if mask]
+        tags = [self.id2label[int(self.labels[idx][pos])] for pos in positions]
+        return self.srcs[idx][: len(tags)], tags
 
     def label_frequencies(
         self,
