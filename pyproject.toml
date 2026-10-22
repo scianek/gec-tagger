@@ -1,7 +1,7 @@
 [project]
 name = "gec-tagger"
 version = "0.1.0"
-description = "Train and run edit-tag sequence-tagging models for grammatical error correction (tag, not rewrite)."
+description = "Encoder-only grammatical error correction tagging framework wrapping Hugging Face Transformers."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -17,18 +17,25 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-requires-python = ">=3.12"
+requires-python = ">=3.10"
 dependencies = [
     "torch>=2.6.0",
-    "transformers==4.49.0",
+    "transformers>=4.30.0",
     "rich>=13.7.0",
     "sentencepiece>=0.2.0",
     "protobuf>=4.25.0",
+    "typing_extensions>=4.4.0",
 ]
 
 [project.urls]
 Repository = "https://github.com/scianek/gec-tagger"
 Issues = "https://github.com/scianek/gec-tagger/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "ruff",
+]
 
 [build-system]
 requires = ["hatchling"]

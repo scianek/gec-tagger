@@ -14,9 +14,6 @@ import warnings
 from collections.abc import Iterator
 from pathlib import Path
 
-# typing.Self is 3.11+. typing_extensions provides it on the 3.10 floor.
-from typing import Self
-
 from rich.console import Console
 from rich.panel import Panel
 from rich.progress import (
@@ -29,6 +26,9 @@ from rich.progress import (
     TimeRemainingColumn,
 )
 from rich.table import Table
+
+# typing.Self is 3.11+. typing_extensions provides it on the 3.10 floor.
+from typing_extensions import Self
 
 # These log to stderr around the progress bar.
 _NOISY_LOGGERS = (

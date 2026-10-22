@@ -7,7 +7,7 @@ are applied repeatedly until the sentence stops changing.
 
 ## Install
 
-Requires Python 3.12+.
+Requires Python 3.10+.
 
 Install with pip, or add it as a dependency:
 
