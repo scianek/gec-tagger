@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import shutil
 from dataclasses import asdict, dataclass
@@ -204,6 +205,9 @@ class Trainer:
         self.train_dataset = train_dataset
         self.eval_dataset = eval_dataset
         self.args = args or TrainingArguments(output_dir="runs/default")
+
+        # Tokenizers' fork warnings corrupt the progress display.
+        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
         device_str = self.args.device or (
             "cuda" if torch.cuda.is_available() else "cpu"

@@ -5,6 +5,7 @@ Handles $START registration and the tag vocabulary.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -192,6 +193,9 @@ def train_tagger(
     counter state are restored, and a mid-epoch checkpoint continues from
     the batch it stopped on. Tagged files from the earlier run are reused.
     """
+    # Tokenizers' fork warnings corrupt the progress display.
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
     output_dir = Path(output_dir)
     data_dir = output_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
