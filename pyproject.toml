@@ -44,8 +44,11 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["gec_tagger"]
 
-[[tool.uv.index]]
-url = "https://download.pytorch.org/whl/cu124"
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.pyright]
 include = ["gec_tagger"]
+
+[[tool.uv.index]]
+url = "https://download.pytorch.org/whl/cu124"

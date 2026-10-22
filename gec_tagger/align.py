@@ -44,7 +44,8 @@ def _check_merge(src_span: list[str], tgt_span: list[str]) -> str | None:
 
 
 def transform_tag(
-    src: str, tgt: str,
+    src: str,
+    tgt: str,
 ) -> str | None:
     """A zero-cost $TRANSFORM_* tag mapping src -> tgt, or None."""
     if src == tgt:

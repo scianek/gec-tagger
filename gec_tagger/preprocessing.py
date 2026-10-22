@@ -11,9 +11,9 @@ from .align import START, align_tokens
 from .editing import apply_tags_to_sequence
 
 # Must match the delimiters in dataset.load_tagger_file().
-_LABEL_SEP = "SEPL|||SEPR"      # separates token from its tag(s)
-_OPS_SEP = "SEPL__SEPR"         # separates multiple tags on one token
-_TOK_SEP = " "                  # separates token|||tag pairs in a line
+_LABEL_SEP = "SEPL|||SEPR"  # separates token from its tag(s)
+_OPS_SEP = "SEPL__SEPR"  # separates multiple tags on one token
+_TOK_SEP = " "  # separates token|||tag pairs in a line
 
 
 def _serialize(src_tokens: list[str], labels: list[list[str]]) -> str:

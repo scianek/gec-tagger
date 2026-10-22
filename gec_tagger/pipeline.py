@@ -214,9 +214,7 @@ def train_tagger(
         raise ValueError(
             "No training pairs survived alignment and round-trip verification."
         )
-    train_ds = load_dataset(
-        train_tagged, tokenizer, max_length=max_length, lazy=lazy
-    )
+    train_ds = load_dataset(train_tagged, tokenizer, max_length=max_length, lazy=lazy)
 
     valid_ds = None
     if valid is not None:

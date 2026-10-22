@@ -80,8 +80,7 @@ class TaggerDataset(Dataset):
     def encode_labels(self, vocab: VocabConfig) -> None:
         oov_id = vocab.label2id["<OOV>"]
         self.labels = [
-            [vocab.label2id.get(str(label), oov_id) for label in seq]
-            for seq in self.labels
+            [vocab.label2id.get(str(label), oov_id) for label in seq] for seq in self.labels
         ]
         self.d_labels = [
             [vocab.d_label2id[str(label)] for label in seq] for seq in self.d_labels
