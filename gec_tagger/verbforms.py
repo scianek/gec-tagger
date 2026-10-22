@@ -172,14 +172,36 @@ for _stem, _forms in _IRREGULAR.items():
 
 # Longer verbs stressed on the last syllable still double (admit, occur)
 _DOUBLE_EXCEPTIONS = {
-    "admit", "commit", "permit", "submit", "transmit", "omit",
-    "begin", "equip", "occur", "prefer", "refer", "transfer", "defer", "stir",
-    "control", "format", "handicap",
+    "admit",
+    "commit",
+    "permit",
+    "submit",
+    "transmit",
+    "omit",
+    "begin",
+    "equip",
+    "occur",
+    "prefer",
+    "refer",
+    "transfer",
+    "defer",
+    "stir",
+    "control",
+    "format",
+    "handicap",
 }
 
 # Bases already ending in a doubled consonant (add, buzz); don't collapse them
 _VALID_DOUBLE_ENDINGS = {
-    "add", "odd", "buzz", "fizz", "jazz", "egg", "err", "inn", "ebb"
+    "add",
+    "odd",
+    "buzz",
+    "fizz",
+    "jazz",
+    "egg",
+    "err",
+    "inn",
+    "ebb",
 }
 
 # -ie verbs, to tell "dying" (die) from "carrying" (carry)

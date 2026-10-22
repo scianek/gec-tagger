@@ -12,9 +12,10 @@ Edit = tuple[int, int, str]
 def read_parallel_files(src_path, tgt_path) -> Iterator[Pair]:
     """Pairs from two one-sentence-per-line files. A length mismatch raises,
     since pairing by line number would otherwise shift everything."""
-    with open(src_path, encoding="utf-8") as src_f, open(
-        tgt_path, encoding="utf-8"
-    ) as tgt_f:
+    with (
+        open(src_path, encoding="utf-8") as src_f,
+        open(tgt_path, encoding="utf-8") as tgt_f,
+    ):
         lineno = 0
         while True:
             src_line = src_f.readline()

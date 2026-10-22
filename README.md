@@ -71,6 +71,12 @@ Settings not listed here pass through to `TrainingArguments`, including
 Training renders `rich` progress bars. `verbose=True` shows warnings that are
 otherwise hidden.
 
+## Tests
+
+```bash
+uv run pytest
+```
+
 ## License
 
 Released under the MIT license. See [LICENSE](LICENSE).

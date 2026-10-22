@@ -39,6 +39,24 @@ def _resolve_precision(precision: str, device: str | torch.device) -> str:
     return "bf16" if torch.cuda.is_bf16_supported() else "fp16"
 
 
+def _resume_position(
+    n_batches: int,
+    grad_accumulation: int,
+    saved_epoch: int,
+    saved_step: int,
+) -> tuple[int, int]:
+    """Epoch to start from and the batches of it to skip, from a checkpoint.
+
+    An epoch takes len(loader) // grad_accumulation steps. The scheduler
+    and progress bar use the rounded-up count instead.
+    """
+    epoch_steps = max(n_batches // grad_accumulation, 1)
+    steps_in_epoch = saved_step % epoch_steps
+    if steps_in_epoch == 0 and saved_step > 0:
+        return saved_epoch + 1, 0  # saved at the end of its epoch
+    return saved_epoch, steps_in_epoch * grad_accumulation
+
+
 # Values accepted by save_strategy and eval_strategy. "no" disables
 _STRATEGIES = ("no", "epoch", "steps")
 
@@ -317,19 +335,12 @@ class Trainer:
             self._restore_rng(trainer_state["rng"])
 
             # A step checkpoint can land mid-epoch; resume there, not at the next
-            #
-            # An epoch steps once per full accumulation group, so it ends after
-            # len(loader) // grad_accumulation steps rather than the rounded-up
-            # count the scheduler and progress bar use.
-            epoch_steps = max(len(train_loader) // args.grad_accumulation, 1)
-            saved_epoch = int(trainer_state["epoch"])
-            saved_step = int(trainer_state["global_step"])
-            steps_in_epoch = saved_step % epoch_steps
-            if steps_in_epoch == 0 and saved_step > 0:
-                start_epoch = saved_epoch + 1  # saved at the end of its epoch
-            else:
-                start_epoch = saved_epoch
-                batches_to_skip = steps_in_epoch * args.grad_accumulation
+            start_epoch, batches_to_skip = _resume_position(
+                n_batches=len(train_loader),
+                grad_accumulation=args.grad_accumulation,
+                saved_epoch=int(trainer_state["epoch"]),
+                saved_step=int(trainer_state["global_step"]),
+            )
 
             if start_epoch >= args.n_cold_epochs:
                 self.model.unfreeze_encoder()
@@ -879,9 +890,7 @@ class Trainer:
                 "python": random.getstate(),
                 "torch": torch.get_rng_state(),
                 "cuda": (
-                    torch.cuda.get_rng_state_all()
-                    if torch.cuda.is_available()
-                    else []
+                    torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []
                 ),
             },
         }
