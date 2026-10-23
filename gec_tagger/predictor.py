@@ -1,15 +1,25 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from typing import overload
+from pathlib import Path
+from typing import cast, overload
 
 import torch
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from .config import TaggerConfig
 from .editing import apply_tags_to_sequence
-from .modeling import Tagger, _move_to_device
+from .export import INT8_MODEL_FILE, MODEL_FILE
+from .modeling import (
+    Tagger,
+    TaggerPredictionOutput,
+    _move_to_device,
+    prediction_from_logits,
+)
 from .types import CorrectionResult, EditSpan, IterationState
+
+# Checked in this order, so a directory can only ever resolve to one of them.
+ONNX_MODEL_FILES = (MODEL_FILE, INT8_MODEL_FILE)
 
 
 def _build_word_masks(
@@ -39,17 +49,84 @@ def _strip_start(tokens: list[str]) -> str:
     return " ".join(tokens).strip()
 
 
-class Predictor:
-    """Model plus tokenizer, with the correction loop on top.
+def _find_onnx_model(path: Path) -> Path | None:
+    for name in ONNX_MODEL_FILES:
+        candidate = path / name
+        if candidate.is_file():
+            return candidate
+    return None
 
-    keep_confidence shifts $KEEP up before argmax, so a higher value is more
-    conservative. min_error_prob is the detection threshold below which a
-    sentence is passed through unchanged.
+
+def _onnx_providers(onnxruntime) -> list[str]:
+    if "CUDAExecutionProvider" in onnxruntime.get_available_providers():
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    return ["CPUExecutionProvider"]
+
+
+class _OnnxTagger:
+    """An ONNX Runtime session behind the parts of Tagger inference uses.
+
+    Exposes the same ``config`` and ``predict()`` contract as Tagger.
     """
 
     def __init__(
         self,
-        model: Tagger,
+        model_path: str | Path,
+        providers: list[str] | None = None,
+    ) -> None:
+        try:
+            import onnxruntime
+        except ImportError as error:  # pragma: no cover - depends on the install
+            raise ImportError(
+                "Loading an ONNX tagger requires 'onnxruntime'. "
+                "Install it with: pip install 'gec-tagger[onnx]'"
+            ) from error
+
+        self.model_path = Path(model_path)
+        self.config = cast(
+            TaggerConfig, TaggerConfig.from_pretrained(str(self.model_path.parent))
+        )
+        self.session = onnxruntime.InferenceSession(
+            str(self.model_path),
+            providers=providers or _onnx_providers(onnxruntime),
+        )
+
+    def predict(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        word_masks: torch.Tensor,
+        keep_confidence: float = 0.0,
+        min_error_prob: float = 0.0,
+    ) -> TaggerPredictionOutput:
+        """One inference pass, decoded like Tagger.predict()."""
+        logits_labels, logits_d = self.session.run(
+            ["logits_labels", "logits_d"],
+            {
+                "input_ids": input_ids.cpu().numpy(),
+                "attention_mask": attention_mask.cpu().numpy(),
+            },
+        )
+        return prediction_from_logits(
+            self.config,
+            torch.from_numpy(logits_labels),
+            torch.from_numpy(logits_d),
+            word_masks,
+            keep_confidence=keep_confidence,
+            min_error_prob=min_error_prob,
+        )
+
+
+class Predictor:
+    """Model plus tokenizer, with the correction loop on top.
+
+    keep_confidence shifts $KEEP up before argmax. The min_error_prob is the
+    detection threshold below which a sentence is passed through unchanged.
+    """
+
+    def __init__(
+        self,
+        model: Tagger | _OnnxTagger,
         tokenizer: PreTrainedTokenizerBase,
         device: torch.device | None = None,
         batch_size: int = 128,
@@ -57,11 +134,19 @@ class Predictor:
         keep_confidence: float = 0.0,
         min_error_prob: float = 0.0,
     ):
-        self.device = device or (
-            torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-        )
-        self.model = model.eval()
-        _move_to_device(self.model, self.device)
+        if isinstance(model, _OnnxTagger):
+            # ONNX Runtime owns placement through its execution providers, so
+            # tensors stay on the host and device is ignored.
+            self.device = torch.device("cpu")
+            self.model = model
+        else:
+            self.device = device or (
+                torch.device("cuda")
+                if torch.cuda.is_available()
+                else torch.device("cpu")
+            )
+            self.model = model.eval()
+            _move_to_device(self.model, self.device)
         self.tokenizer = tokenizer
         self.batch_size = batch_size
         self.n_iterations = n_iterations
@@ -69,13 +154,19 @@ class Predictor:
         self.min_error_prob = min_error_prob
 
     @classmethod
-    def from_pretrained(cls, model_name_or_path: str, **kwargs) -> Predictor:
+    def from_pretrained(cls, model_name_or_path: str | Path, **kwargs) -> Predictor:
         """Load a checkpoint by model id or path.
 
-        Remaining kwargs go to the constructor.
+        A directory holding an exported model.onnx runs with ONNX Runtime.
         """
-        model = Tagger.from_pretrained(model_name_or_path)
-        tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
+        path = Path(model_name_or_path)
+        onnx_path = _find_onnx_model(path) if path.is_dir() else None
+        if onnx_path is not None:
+            tokenizer = AutoTokenizer.from_pretrained(str(model_name_or_path))
+            return cls(model=_OnnxTagger(onnx_path), tokenizer=tokenizer, **kwargs)
+
+        model = Tagger.from_pretrained(str(model_name_or_path))
+        tokenizer = AutoTokenizer.from_pretrained(str(model_name_or_path))
         return cls(model=model, tokenizer=tokenizer, **kwargs)
 
     @overload

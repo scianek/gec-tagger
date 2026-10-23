@@ -32,6 +32,14 @@ Repository = "https://github.com/scianek/gec-tagger"
 Issues = "https://github.com/scianek/gec-tagger/issues"
 
 [project.optional-dependencies]
+onnx = [
+    "onnx>=1.14.0",
+    "onnxruntime>=1.16.0",
+]
+onnx-gpu = [
+    "onnx>=1.14.0",
+    "onnxruntime-gpu>=1.16.0",
+]
 dev = [
     "pytest",
     "ruff",

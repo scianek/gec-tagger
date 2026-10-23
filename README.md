@@ -16,6 +16,9 @@ pip install git+https://github.com/scianek/gec-tagger.git
 uv add git+https://github.com/scianek/gec-tagger.git
 ```
 
+The `onnx` and `onnx-gpu` extras install onnxruntime for CPU or CUDA.
+`uv sync --extra dev` installs pytest and ruff.
+
 ## Inference
 
 From Python, load a checkpoint and correct a list of sentences:
@@ -70,6 +73,12 @@ Settings not listed here pass through to `TrainingArguments`, including
 
 Training renders `rich` progress bars. `verbose=True` shows warnings that are
 otherwise hidden.
+
+## Export
+
+`export_to_onnx` writes the graph, tokenizer and model config into one
+directory. `Predictor.from_pretrained` loads the graph when one is present.
+`quantize` accepts `fp16` or `int8`.
 
 ## License
 

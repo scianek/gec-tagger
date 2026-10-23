@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 import torch.nn.functional as F
@@ -218,35 +219,59 @@ class Tagger(PreTrainedModel):
     ) -> TaggerPredictionOutput:
         """One inference pass. See prediction_from_logits()."""
         outputs = self.forward(input_ids, attention_mask)
-        assert outputs.logits_labels is not None
-        assert outputs.logits_d is not None
-
-        prob_labels = F.softmax(outputs.logits_labels, dim=-1)
-        prob_d = F.softmax(outputs.logits_d, dim=-1)
-
-        keep_id = self.config.label2id[TaggerConfig.KEEP_TAG]
-        prob_labels[:, :, keep_id] += keep_confidence
-
-        pred_label_ids = torch.argmax(prob_labels, dim=-1)
-
-        incor_id = self.config.D_LABEL2ID[TaggerConfig.INCORRECT_TAG]
-        prob_d_incor = prob_d[:, :, incor_id]
-        max_error_prob = torch.max(prob_d_incor * word_masks, dim=-1).values
-        pred_label_ids[max_error_prob < min_error_prob] = keep_id
-
-        pred_labels = self._decode_label_ids(pred_label_ids)
-
-        return TaggerPredictionOutput(
-            probability_labels=prob_labels,
-            probability_d=prob_d,
-            pred_label_ids=pred_label_ids,
-            pred_labels=pred_labels,
-            max_error_probability=max_error_prob,
+        logits_labels = outputs.logits_labels
+        logits_d = outputs.logits_d
+        assert logits_labels is not None and logits_d is not None
+        return prediction_from_logits(
+            cast(TaggerConfig, self.config),
+            logits_labels,
+            logits_d,
+            word_masks,
+            keep_confidence=keep_confidence,
+            min_error_prob=min_error_prob,
         )
 
-    def _decode_label_ids(self, pred_label_ids: torch.Tensor) -> list[list[str]]:
-        id2label = self.config.id2label
-        return [[id2label[i] for i in row.tolist()] for row in pred_label_ids]
+
+def decode_label_ids(
+    config: TaggerConfig, pred_label_ids: torch.Tensor
+) -> list[list[str]]:
+    id2label = config.id2label
+    return [[id2label[i] for i in row.tolist()] for row in pred_label_ids]
+
+
+def prediction_from_logits(
+    config: TaggerConfig,
+    logits_labels: torch.Tensor,
+    logits_d: torch.Tensor,
+    word_masks: torch.Tensor,
+    keep_confidence: float = 0.0,
+    min_error_prob: float = 0.0,
+) -> TaggerPredictionOutput:
+    """Turn raw logits into predicted tags.
+
+    Shared by the PyTorch forward pass and the ONNX backend, so both apply the
+    same $KEEP shift and detection threshold.
+    """
+    prob_labels = F.softmax(logits_labels, dim=-1)
+    prob_d = F.softmax(logits_d, dim=-1)
+
+    keep_id = config.label2id[TaggerConfig.KEEP_TAG]
+    prob_labels[:, :, keep_id] += keep_confidence
+
+    pred_label_ids = torch.argmax(prob_labels, dim=-1)
+
+    incor_id = config.D_LABEL2ID[TaggerConfig.INCORRECT_TAG]
+    prob_d_incor = prob_d[:, :, incor_id]
+    max_error_prob = torch.max(prob_d_incor * word_masks, dim=-1).values
+    pred_label_ids[max_error_prob < min_error_prob] = keep_id
+
+    return TaggerPredictionOutput(
+        probability_labels=prob_labels,
+        probability_d=prob_d,
+        pred_label_ids=pred_label_ids,
+        pred_labels=decode_label_ids(config, pred_label_ids),
+        max_error_probability=max_error_prob,
+    )
 
 
 AutoModel.register(TaggerConfig, Tagger)
