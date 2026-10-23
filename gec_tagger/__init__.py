@@ -6,7 +6,13 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-from .corpora import read_m2, read_parallel_files, read_tsv, split_corpus
+from .corpora import (
+    read_m2,
+    read_parallel_files,
+    read_tsv,
+    resolve_dataset_source,
+    split_corpus,
+)
 
 if TYPE_CHECKING:
     from .align import align_tokens
@@ -46,6 +52,7 @@ __all__ = [
     "read_m2",
     "read_parallel_files",
     "read_tsv",
+    "resolve_dataset_source",
     "split_corpus",
     "train_tagger",
 ]
