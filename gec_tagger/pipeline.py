@@ -38,7 +38,7 @@ class TrainResult:
     summary: dict[str, Any]
 
     def predictor(self, **kwargs: Any) -> Predictor:
-        return Predictor.from_pretrained(str(self.best), **kwargs)
+        return Predictor.from_pretrained(self.best, **kwargs)
 
 
 def _build_tokenizer(base_model: str):
