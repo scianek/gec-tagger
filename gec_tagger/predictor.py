@@ -16,6 +16,7 @@ from .modeling import (
     _move_to_device,
     prediction_from_logits,
 )
+from .tokenize import detokenize_sentence, tokenize_sentence
 from .types import CorrectionResult, EditSpan, IterationState
 
 # Checked in this order, so a directory can only ever resolve to one of them.
@@ -43,10 +44,16 @@ def _build_word_masks(
     return torch.tensor(masks, dtype=torch.long)
 
 
-def _strip_start(tokens: list[str]) -> str:
+def _split(sentence: str, pretokenized: bool) -> list[str]:
+    return sentence.split() if pretokenized else tokenize_sentence(sentence)
+
+
+def _render(tokens: list[str], pretokenized: bool) -> str:
     if tokens and tokens[0] == "$START":
         tokens = tokens[1:]
-    return " ".join(tokens).strip()
+    if pretokenized:
+        return " ".join(tokens).strip()
+    return detokenize_sentence(tokens)
 
 
 def _find_onnx_model(path: Path) -> Path | None:
@@ -170,22 +177,28 @@ class Predictor:
         return cls(model=model, tokenizer=tokenizer, **kwargs)
 
     @overload
-    def correct(self, sentences: str) -> CorrectionResult: ...
+    def correct(
+        self, sentences: str, pretokenized: bool = False
+    ) -> CorrectionResult: ...
 
     @overload
-    def correct(self, sentences: list[str]) -> list[CorrectionResult]: ...
+    def correct(
+        self, sentences: list[str], pretokenized: bool = False
+    ) -> list[CorrectionResult]: ...
 
     def correct(
-        self, sentences: str | list[str]
+        self, sentences: str | list[str], pretokenized: bool = False
     ) -> CorrectionResult | list[CorrectionResult]:
         """Correct raw sentences, running the loop to completion.
 
-        Returns one CorrectionResult per input, in order.
+        Punctuation is split into its own token before the model runs and
+        glued back afterwards. pretokenized=True takes the benchmark form
+        instead. Returns one CorrectionResult per input, in order.
         """
         single = isinstance(sentences, str)
         batch = [sentences] if single else sentences
         results = [CorrectionResult(original=s, corrected=s) for s in batch]
-        for state in self._correction_loop(batch):
+        for state in self._correction_loop(batch, pretokenized=pretokenized):
             result = results[state.sentence_index]
             if not state.is_final:
                 result.iterations += 1
@@ -218,40 +231,44 @@ class Predictor:
                             )
                         )
             if state.is_final:
-                result.corrected = _strip_start(state.source_tokens)
+                result.corrected = _render(state.source_tokens, pretokenized)
 
         return results[0] if single else results
 
     @overload
-    def __call__(self, sentences: str) -> CorrectionResult: ...
+    def __call__(
+        self, sentences: str, pretokenized: bool = False
+    ) -> CorrectionResult: ...
 
     @overload
-    def __call__(self, sentences: list[str]) -> list[CorrectionResult]: ...
+    def __call__(
+        self, sentences: list[str], pretokenized: bool = False
+    ) -> list[CorrectionResult]: ...
 
     def __call__(
-        self, sentences: str | list[str]
+        self, sentences: str | list[str], pretokenized: bool = False
     ) -> CorrectionResult | list[CorrectionResult]:
-        return self.correct(sentences)
+        return self.correct(sentences, pretokenized=pretokenized)
 
     def correct_streaming(
         self,
         sentences: str | list[str],
+        pretokenized: bool = False,
     ) -> Generator[IterationState, None, None]:
-        """Yield one state per correction step.
-
-        Sentences are interleaved, so one that converges early finishes before
-        the slower ones.
-        """
+        """Yield one state per correction step, sentences interleaved."""
         batch = [sentences] if isinstance(sentences, str) else sentences
-        yield from self._correction_loop(batch)
+        yield from self._correction_loop(batch, pretokenized=pretokenized)
 
     def _correction_loop(
         self,
         sentences: list[str],
+        pretokenized: bool = True,
     ) -> Generator[IterationState, None, None]:
         """Up to n_iterations passes. Sentences with no predicted change are
         finalized early and drop out."""
-        active_tokens: list[list[str]] = [["$START"] + s.split() for s in sentences]
+        active_tokens: list[list[str]] = [
+            ["$START"] + _split(sentence, pretokenized) for sentence in sentences
+        ]
         active_indices: list[int] = list(range(len(sentences)))
 
         for iteration in range(self.n_iterations):

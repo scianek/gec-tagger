@@ -90,6 +90,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     predict.add_argument("--batch-size", type=int, default=argparse.SUPPRESS)
     predict.add_argument("--device", default=argparse.SUPPRESS)
+    predict.add_argument(
+        "--pretokenized",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="input is already whitespace-tokenized, as in the benchmark files",
+    )
     predict.set_defaults(handler=_predict)
 
     export = subparsers.add_parser(
@@ -196,15 +202,17 @@ def _predict(args: argparse.Namespace) -> int:
     options = {
         key: value
         for key, value in vars(args).items()
-        if key not in ("command", "checkpoint", "text", "handler")
+        if key not in ("command", "checkpoint", "text", "handler", "pretokenized")
     }
     if "device" in options:
         options["device"] = torch.device(options["device"])
 
     predictor = Predictor.from_pretrained(args.checkpoint, **options)
+    # Natural text unless told otherwise, so typed punctuation needs no spaces.
+    pretokenized = getattr(args, "pretokenized", False)
 
     if args.text:
-        print(_format_result(predictor(" ".join(args.text))))
+        print(_format_result(predictor(" ".join(args.text), pretokenized=pretokenized)))
         return 0
 
     print("Type a sentence to correct it. 'exit' or Ctrl+C stops.")
@@ -217,7 +225,7 @@ def _predict(args: argparse.Namespace) -> int:
         if line.strip().lower() in ("exit", "quit"):
             return 0
         if line.strip():
-            print(_format_result(predictor(line)))
+            print(_format_result(predictor(line, pretokenized=pretokenized)))
 
 
 def _export(args: argparse.Namespace) -> int:

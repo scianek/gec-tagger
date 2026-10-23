@@ -16,6 +16,7 @@ from .corpora import (
     resolve_dataset_source,
     split_corpus,
 )
+from .tokenize import detokenize_sentence, tokenize_sentence
 
 if TYPE_CHECKING:
     # Static view of the names __getattr__ serves at runtime.
@@ -50,6 +51,7 @@ __all__ = [
     "VocabConfig",
     "align_tokens",
     "build_vocab_from_frequencies",
+    "detokenize_sentence",
     "export_to_onnx",
     "load_dataset",
     "load_vocab_from_labels_file",
@@ -58,6 +60,7 @@ __all__ = [
     "read_tsv",
     "resolve_dataset_source",
     "split_corpus",
+    "tokenize_sentence",
     "train_tagger",
 ]
 

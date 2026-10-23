@@ -25,13 +25,17 @@ class StubResult(SimpleNamespace):
 
 class StubPredictor:
     seen_kwargs: ClassVar[dict] = {}
+    seen_calls: ClassVar[list] = []
 
     @classmethod
     def from_pretrained(cls, checkpoint, **kwargs):
         cls.seen_kwargs = {"checkpoint": checkpoint, **kwargs}
         return cls()
 
-    def __call__(self, sentence):
+    def __call__(self, sentence, pretokenized=False):
+        StubPredictor.seen_calls.append(
+            {"sentence": sentence, "pretokenized": pretokenized}
+        )
         return StubResult(
             original=sentence,
             corrected=sentence.replace("have", "has"),
@@ -304,6 +308,35 @@ def test_predict_with_text_prints_the_correction(monkeypatch, capsys):
     assert StubPredictor.seen_kwargs["checkpoint"] == Path("runs/exp1")
 
 
+def test_predict_uses_natural_text_by_default(monkeypatch, capsys):
+    monkeypatch.setattr(predictor_module, "Predictor", StubPredictor)
+    monkeypatch.setattr(StubPredictor, "seen_calls", [])
+
+    assert cli.main(["predict", "runs/exp1", "He", "have", "car."]) == 0
+    capsys.readouterr()
+
+    assert StubPredictor.seen_calls == [
+        {"sentence": "He have car.", "pretokenized": False}
+    ]
+
+
+def test_pretokenized_flag_is_passed_to_the_correction_call(monkeypatch, capsys):
+    monkeypatch.setattr(predictor_module, "Predictor", StubPredictor)
+    monkeypatch.setattr(StubPredictor, "seen_calls", [])
+
+    assert (
+        cli.main(["predict", "runs/exp1", "He", "have", "car", ".", "--pretokenized"])
+        == 0
+    )
+    capsys.readouterr()
+
+    assert StubPredictor.seen_calls == [
+        {"sentence": "He have car .", "pretokenized": True}
+    ]
+    # The flag belongs to the correction call, not to the checkpoint loader.
+    assert "pretokenized" not in StubPredictor.seen_kwargs
+
+
 def test_predict_passes_its_flags_to_the_predictor(monkeypatch, capsys):
     monkeypatch.setattr(predictor_module, "Predictor", StubPredictor)
 
@@ -332,7 +365,7 @@ def test_predict_passes_its_flags_to_the_predictor(monkeypatch, capsys):
 
 def test_predict_prints_when_nothing_changed(monkeypatch, capsys):
     class Unchanged(StubPredictor):
-        def __call__(self, sentence):
+        def __call__(self, sentence, pretokenized=False):
             return StubResult(
                 original=sentence, corrected=sentence, edits=[], iterations=0
             )
