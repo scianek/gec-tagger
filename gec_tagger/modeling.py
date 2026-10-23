@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import cast
 
 import torch
@@ -30,6 +31,27 @@ class TaggerPredictionOutput:
     pred_label_ids: torch.Tensor  # (batch, seq_len)
     pred_labels: list[list[str]]  # decoded tags, one per word
     max_error_probability: torch.Tensor  # (batch,) max $INCORRECT prob
+
+
+def _copy_shared_label_rows(saved: Tagger, model: Tagger) -> None:
+    """Give the new tag head the saved row of every label both vocabularies
+    have. Ids differ once a corpus adds or drops edit types, so the rows are
+    matched by name. <PAD> has none."""
+    old_label2id = saved.config.label2id or {}
+    old_rows = saved.config.n_labels - 1
+    new_rows = model.config.n_labels - 1
+
+    with torch.no_grad():
+        for label, new_id in (model.config.label2id or {}).items():
+            old_id = old_label2id.get(label)
+            if old_id is None or new_id >= new_rows or old_id >= old_rows:
+                continue
+            model.label_proj_layer.weight[new_id].copy_(
+                saved.label_proj_layer.weight[old_id]
+            )
+            model.label_proj_layer.bias[new_id].copy_(
+                saved.label_proj_layer.bias[old_id]
+            )
 
 
 def _move_to_device(model: nn.Module, device: torch.device) -> None:
@@ -118,6 +140,35 @@ class Tagger(PreTrainedModel):
         model.bert.resize_token_embeddings(target_vocab_size, mean_resizing=False)
         # cls(config) already initialised the heads. post_init() here would
         # reinitialise the loaded encoder.
+        model.freeze_encoder()
+        return model
+
+    @classmethod
+    def from_tagger_checkpoint(
+        cls, checkpoint: str | Path, config: TaggerConfig
+    ) -> Tagger:
+        """A fresh Tagger for a new corpus, warm-started from a saved one.
+
+        Keeps every tag-head row whose label the new corpus still produces.
+        Labels it adds start from their initial weights.
+        """
+        saved = cls.from_pretrained(str(checkpoint))
+        # Rebuild the encoder from the weights in hand. model_id names a
+        # checkpoint directory here, which no AutoModel call could resolve.
+        config.encoder_config = saved.bert.config.to_dict()
+        if config.encoder_vocab_size is None:
+            config.encoder_vocab_size = saved.config.encoder_vocab_size
+        elif config.encoder_vocab_size != saved.config.encoder_vocab_size:
+            raise ValueError(
+                "the tokenizer is wider than the checkpoint's encoder: "
+                f"{config.encoder_vocab_size} vs {saved.config.encoder_vocab_size}; "
+                "load the tokenizer from the checkpoint you warm-start from"
+            )
+
+        model = cls(config)
+        model.bert.load_state_dict(saved.bert.state_dict())
+        model.d_proj_layer.load_state_dict(saved.d_proj_layer.state_dict())
+        _copy_shared_label_rows(saved, model)
         model.freeze_encoder()
         return model
 
