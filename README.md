@@ -71,6 +71,10 @@ with early stopping controlled via `early_stopping_patience`.
 Settings not listed here pass through to `TrainingArguments`, including
 `save_total_limit`, gradient accumulation and gradient checkpointing.
 
+`resume_from_checkpoint="auto"` continues from the newest checkpoint, restoring
+model, optimizer and RNG state. A mid-epoch checkpoint resumes at the batch it
+stopped on.
+
 Training renders `rich` progress bars. `verbose=True` shows warnings that are
 otherwise hidden.
 

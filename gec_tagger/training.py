@@ -82,12 +82,16 @@ class TrainingArguments:
     same score.
 
     overwrite_output_dir lets a fresh run reuse a directory that already
-    holds checkpoints, clearing them first. Without it, or
-    resume_from_checkpoint, such a directory raises an error.
+    holds checkpoints, clearing them first. It only applies to fresh runs:
+    with resume_from_checkpoint="auto" or True, such a directory is resumed
+    instead, and an explicit False without overwrite raises.
 
-    resume_from_checkpoint=True continues from the latest checkpoint-<step>.
-    None or False starts fresh, and a path resumes from that checkpoint.
-    train()'s argument overrides this field.
+    resume_from_checkpoint="auto" (the default) continues from the latest
+    checkpoint-<step> when output_dir holds one, and starts fresh when it does
+    not, so the same call works before and after the first run. True is the
+    strict form: it also resumes, but raises when there is nothing to resume
+    from. None or False always start fresh, and a path resumes from that
+    checkpoint. train()'s argument overrides this field.
 
     verbose=True shows library logs and warnings that training otherwise
     hides behind the progress display.
@@ -107,7 +111,7 @@ class TrainingArguments:
     greater_is_better: bool | None = None
     load_best_model_at_end: bool = True
 
-    resume_from_checkpoint: bool | PathLike | None = None
+    resume_from_checkpoint: bool | PathLike | str | None = "auto"
 
     # The tagger's two-phase schedule.
     n_epochs: int = 10
@@ -232,16 +236,12 @@ class Trainer:
 
     def train(
         self,
-        resume_from_checkpoint: bool | PathLike | None = None,
+        resume_from_checkpoint: bool | PathLike | str | None = None,
     ) -> dict[str, Any]:
         """Run the full two-phase schedule and return a summary dict.
 
-        resume_from_checkpoint=True picks up the highest-numbered
-        checkpoint-<step> in output_dir. False starts fresh, and a path
-        resumes from that directory. None falls back to
-        TrainingArguments.resume_from_checkpoint. Resuming with no checkpoint
-        raises an error. Model, optimizer, scheduler, scaler, counters and RNG
-        state are restored.
+        None falls back to TrainingArguments.resume_from_checkpoint. The other
+        values are described there.
         """
         self.ui = TrainingUI(verbose=self.args.verbose)
         with quiet(self.args.verbose), self.ui:
@@ -259,7 +259,7 @@ class Trainer:
 
     def _train(
         self,
-        resume_from_checkpoint: bool | PathLike | None,
+        resume_from_checkpoint: bool | PathLike | str | None,
     ) -> dict[str, Any]:
         args = self.args
         self._seed_everything(args.seed)
@@ -591,13 +591,9 @@ class Trainer:
         output_dir.mkdir(parents=True, exist_ok=True)
 
     def _resolve_resume(
-        self, resume_from_checkpoint: bool | PathLike | None
+        self, resume_from_checkpoint: bool | PathLike | str | None
     ) -> Path | None:
-        """Checkpoint directory to resume from, or None for a fresh run.
-
-        True means the newest checkpoint in output_dir, and raises if there is
-        none.
-        """
+        """Checkpoint to resume from, or None for a fresh run."""
         requested = (
             self.args.resume_from_checkpoint
             if resume_from_checkpoint is None
@@ -606,6 +602,14 @@ class Trainer:
         if requested is None or requested is False:
             return None
         if requested is True:
+            checkpoint = self._find_last_checkpoint(Path(self.args.output_dir))
+            if checkpoint is None:
+                raise ValueError(
+                    "resume_from_checkpoint=True, but no checkpoint-* directory "
+                    f"was found in {self.args.output_dir}"
+                )
+            return checkpoint
+        if requested == "auto":
             return self._find_last_checkpoint(Path(self.args.output_dir))
         path = Path(requested)
         if not path.exists():
@@ -613,18 +617,15 @@ class Trainer:
         return path
 
     @staticmethod
-    def _find_last_checkpoint(output_dir: Path) -> Path:
-        """The highest-numbered checkpoint-<step> directory in output_dir."""
+    def _find_last_checkpoint(output_dir: Path) -> Path | None:
+        """The highest-numbered checkpoint-<step> in output_dir."""
         checkpoints = [
             (int(path.name.removeprefix("checkpoint-")), path)
             for path in output_dir.glob("checkpoint-*")
             if path.name.removeprefix("checkpoint-").isdigit() and path.is_dir()
         ]
         if not checkpoints:
-            raise ValueError(
-                "resume_from_checkpoint=True, but no checkpoint-* directory "
-                f"was found in {output_dir}"
-            )
+            return None
         return max(checkpoints)[1]
 
     def evaluate(self) -> dict[str, float]:

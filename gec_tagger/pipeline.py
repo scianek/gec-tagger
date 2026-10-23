@@ -187,11 +187,14 @@ def train_tagger(
     verbose=True shows the library logs and warnings that training otherwise
     hides, including the ones emitted while the tokenizer and model load.
 
-    resume_from_checkpoint=True continues from the latest checkpoint-N in
-    output_dir, and raises if there is none. False starts fresh, and a path
-    resumes from that directory. Model, optimizer, scheduler, scaler and
-    counter state are restored, and a mid-epoch checkpoint continues from
-    the batch it stopped on. Tagged files from the earlier run are reused.
+    resume_from_checkpoint="auto" (the default) continues from the latest
+    checkpoint-N in output_dir when there is one, and starts fresh when there
+    is not, so the same call works before and after the first run. True does
+    the same but raises when there is nothing to resume from. False starts
+    fresh, and a path resumes from that directory. Model, optimizer,
+    scheduler, scaler and counter state are restored, and a mid-epoch
+    checkpoint continues from the batch it stopped on. Tagged files from the
+    earlier run are reused.
     """
     # Tokenizers' fork warnings corrupt the progress display.
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -204,12 +207,14 @@ def train_tagger(
     with quiet(verbose):
         tokenizer = _build_tokenizer(base_model)
 
+    # "auto" is the TrainingArguments default, so a run whose directory still
+    # holds tagged files keeps them instead of re-aligning the corpus.
     requested_resume = (
         args.resume_from_checkpoint
         if args is not None
-        else kwargs.get("resume_from_checkpoint")
+        else kwargs.get("resume_from_checkpoint", "auto")
     )
-    resuming = bool(requested_resume)
+    resuming = requested_resume is not None and requested_resume is not False
 
     train_tagged = data_dir / "train.tagged"
     if _reusing_tagged(train_tagged, resuming):
