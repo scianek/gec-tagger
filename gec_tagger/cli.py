@@ -131,7 +131,11 @@ def _load_spec(path: Path) -> dict[str, Any]:
 
 
 def _pairs(value: Any) -> Any:
-    """YAML lists for train/valid become the tuples train_tagger() expects."""
+    """YAML lists for train/valid become the tuples train_tagger() expects.
+
+    A list of dataset paths or mappings is left alone. Only a nested list,
+    which is one (source, target) pair, becomes a tuple.
+    """
     if isinstance(value, list):
         return [
             tuple(item) if isinstance(item, (list, tuple)) else item for item in value

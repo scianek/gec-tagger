@@ -15,7 +15,7 @@ import torch
 from transformers import AutoTokenizer
 
 from .config import TaggerConfig
-from .corpora import split_corpus
+from .corpora import DatasetSpec, resolve_dataset_source, split_corpus
 from .dataset import load_dataset
 from .modeling import Tagger
 from .predictor import Predictor
@@ -148,12 +148,12 @@ def _training_arguments(
 
 
 def train_tagger(
-    train: Pairs | None = None,
+    train: DatasetSpec | None = None,
     output_dir: PathLike | None = None,
-    valid: Pairs | None = None,
+    valid: DatasetSpec | None = None,
     args: TrainingArguments | None = None,
     *,
-    data: PathLike | tuple[PathLike, PathLike] | None = None,
+    data: DatasetSpec | None = None,
     valid_size: int = 5_000,
     keep_ratio: float = 1.0,
     base_model: str = "roberta-base",
@@ -166,22 +166,26 @@ def train_tagger(
     p_dropout: float = 0.0,
     **kwargs: Any,
 ) -> TrainResult:
-    """Tag, index and train on the given pairs, or on a corpus file.
+    """Tag, index and train on the given pairs, or on one or more corpora.
 
-    Inputs are whitespace-tokenized sentences, and any iterable works, so a
-    generator keeps memory bounded. The training settings are either a ready
-    TrainingArguments in args or keyword arguments forwarded to it, so
-    ``epochs=3`` and ``save_strategy="steps"`` both work here. With valid pairs,
-    checkpoints are output_dir/checkpoint-<step> directories, and
-    load_best_model_at_end leaves the best-scoring model in output_dir.
+    train, valid and data take pairs, corpus files, dataset mappings or lists
+    of those. The data= argument splits the corpus itself around valid_size. Training
+    settings come either as a ready TrainingArguments in args or as keyword
+    arguments forwarded to it. base_model may be a saved tagger directory, in
+    which case the run warm-starts from it.
 
-    data= replaces explicit pairs with a corpus to read and split: a .tsv or
-    .m2 file, or a (source_path, target_path) pair of parallel files. The head
-    of a seeded shuffle becomes validation, untouched (valid_size pairs, 0 for
+    The training settings are either a ready TrainingArguments in args or
+    keyword arguments forwarded to it, so ``epochs=3`` and
+    ``save_strategy="steps"`` both work here. With valid pairs, checkpoints are
+    output_dir/checkpoint-<step> directories, and load_best_model_at_end
+    leaves the best-scoring model in output_dir.
+
+    data= reads one or more corpora and splits them itself: the head of a
+    seeded shuffle becomes validation, untouched (valid_size pairs, 0 for
     none), and unchanged pairs are kept in the training half with probability
-    keep_ratio, so a corpus with many already-correct sentences can be
-    downsampled without making the dev score unrealistic. The split follows
-    the training seed.
+    keep_ratio, or with the ratio its dataset mapping gives it. That way a
+    corpus with many already-correct sentences can be downsampled without
+    making the dev score unrealistic. The split follows the training seed.
 
     The score is metric_for_best_model: "loss", "accuracy", "accuracy_d" or
     "f05", the edit-level F0.5 GEC is judged by.
@@ -214,20 +218,25 @@ def train_tagger(
 
     if output_dir is None:
         raise TypeError("train_tagger() requires output_dir")
+    split_seed = args.seed if args is not None else kwargs.get("seed", 42)
     if data is not None:
         if train is not None or valid is not None:
             raise TypeError(
-                "pass either data= (a corpus to split) or train=/valid= pairs, not both"
+                "pass either data= (corpora to split) or train=/valid=, not both"
             )
         train, valid = split_corpus(
-            data,
-            valid_size=valid_size,
-            keep_ratio=keep_ratio,
-            seed=args.seed if args is not None else kwargs.get("seed", 42),
+            data, valid_size=valid_size, keep_ratio=keep_ratio, seed=split_seed
         )
         valid = valid or None
     elif train is None:
-        raise TypeError("train_tagger() requires either train= pairs or data=")
+        raise TypeError("train_tagger() requires either train= or data=")
+    else:
+        # Paths and mappings are read here. Inline pairs pass through.
+        train = resolve_dataset_source(
+            train, default_keep_ratio=keep_ratio, seed=split_seed
+        )
+        if valid is not None:
+            valid = resolve_dataset_source(valid, seed=split_seed)
 
     output_dir = Path(output_dir)
     data_dir = output_dir / "data"

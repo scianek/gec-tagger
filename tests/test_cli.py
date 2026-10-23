@@ -190,6 +190,59 @@ def test_pairs_in_a_spec_arrive_as_tuples(tmp_path, monkeypatch):
     assert calls["valid"] == [("She is here .", "She is here .")]
 
 
+def test_yaml_spec_blends_multiple_datasets(tmp_path, monkeypatch):
+    spec = tmp_path / "spec.yaml"
+    spec.write_text(
+        "output_dir: runs/blend\n"
+        "train:\n"
+        "  - path: data/clang8.tsv\n"
+        "    keep_ratio: 0.1\n"
+        "  - path: data/fce_train.m2\n"
+        "    keep_ratio: 1.0\n"
+        "  - data/bea_train.tsv\n"
+        "valid: data/bea_dev.tsv\n",
+        encoding="utf-8",
+    )
+    calls = {}
+    monkeypatch.setattr(
+        pipeline,
+        "train_tagger",
+        lambda **kwargs: calls.update(kwargs) or SimpleNamespace(best="runs/blend"),
+    )
+
+    assert cli.main(["train", str(spec)]) == 0
+    assert calls["train"] == [
+        {"path": "data/clang8.tsv", "keep_ratio": 0.1},
+        {"path": "data/fce_train.m2", "keep_ratio": 1.0},
+        "data/bea_train.tsv",
+    ]
+    assert calls["valid"] == "data/bea_dev.tsv"
+
+
+def test_a_spec_can_blend_datasets_under_data(tmp_path, monkeypatch):
+    spec = tmp_path / "spec.yaml"
+    spec.write_text(
+        "output_dir: runs/blend\n"
+        "data:\n"
+        "  - data/bea_train.tsv\n"
+        "  - path: data/fce_train.m2\n"
+        "    annotator: 1\n",
+        encoding="utf-8",
+    )
+    calls = {}
+    monkeypatch.setattr(
+        pipeline,
+        "train_tagger",
+        lambda **kwargs: calls.update(kwargs) or SimpleNamespace(best="runs/blend"),
+    )
+
+    assert cli.main(["train", str(spec)]) == 0
+    assert calls["data"] == [
+        "data/bea_train.tsv",
+        {"path": "data/fce_train.m2", "annotator": 1},
+    ]
+
+
 def test_bare_no_in_a_yaml_spec_stays_a_strategy_name(tmp_path, monkeypatch):
     # PyYAML reads a bare "no" as False, but the setting is the string "no".
     spec = tmp_path / "spec.yaml"
