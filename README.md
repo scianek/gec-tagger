@@ -95,7 +95,9 @@ predictor = result.predictor()
 
 `train` and `valid` take any iterable of `(source, target)` pairs, so the corpus
 can stay out of memory. `base_model` is an encoder-only Hub checkpoint (`bert`,
-`roberta`, `deberta-v3`, `modernbert`, ...).
+`roberta`, `deberta-v3`, `modernbert`, ...). To reuse an encoder and its tag
+heads, pass a saved tagger as `base_model` with `cold_epochs=0` and a lower
+learning rate.
 
 `gec_tagger.corpora` reads M2 (CoNLL-2014, BEA-2019), two-column TSV and
 parallel text. `data=` splits the corpus itself: validation is the head of a

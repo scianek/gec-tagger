@@ -5,6 +5,7 @@ Handles $START registration and the tag vocabulary.
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -74,6 +75,20 @@ def _emit_tagged(buffer: list, out: TextIO) -> int:
 
 def _notice(message: str) -> None:
     print(f"· {message}")
+
+
+def _tagger_checkpoint(base_model: str | Path) -> Path | None:
+    path = Path(base_model)
+    config_file = path / "config.json"
+    if not path.is_dir() or not config_file.is_file():
+        return None
+    try:
+        saved = json.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if "Tagger" in (saved.get("architectures") or []):
+        return path
+    return path if saved.get("model_type") == TaggerConfig.model_type else None
 
 
 def _reusing_tagged(path: Path, resuming: bool) -> bool:
@@ -176,6 +191,11 @@ def train_tagger(
     corpus with many already-correct sentences can be downsampled without
     making the dev score unrealistic. The split follows the training seed.
 
+    base_model is a hub encoder id, or a saved tagger directory for a second
+    stage: that checkpoint brings its tokenizer and its weights, and the tag
+    head keeps the rows of the labels the new corpus still produces, so
+    stage 2 can be trained at a lower learning rate with cold_epochs=0.
+
     The score is metric_for_best_model: "loss", "accuracy", "accuracy_d" or
     "f05", the edit-level F0.5 GEC is judged by.
 
@@ -231,6 +251,9 @@ def train_tagger(
     data_dir.mkdir(parents=True, exist_ok=True)
     verbose = bool(kwargs.get("verbose", args.verbose if args is not None else False))
 
+    checkpoint = _tagger_checkpoint(base_model)
+    if checkpoint is not None:
+        _notice(f"Warm-starting from {checkpoint}")
     with quiet(verbose):
         tokenizer = _build_tokenizer(base_model)
 
@@ -275,8 +298,13 @@ def train_tagger(
     if valid_ds is not None:
         valid_ds.encode_labels(vocab)
 
+    # Keep the encoder's model_id, not the local path, so a moved directory loads
+    model_id = base_model
+    if checkpoint is not None:
+        model_id = TaggerConfig.from_pretrained(str(checkpoint)).model_id or base_model
+
     tagger_config = TaggerConfig(
-        model_id=base_model,
+        model_id=model_id,
         # The tokenizer has already grown by $START, so its width is the target
         encoder_vocab_size=len(tokenizer),
         label2id=vocab.label2id,
@@ -285,7 +313,10 @@ def train_tagger(
         p_dropout=p_dropout,
     )
     with quiet(verbose):
-        model = Tagger.from_base_encoder(base_model, tagger_config)
+        if checkpoint is not None:
+            model = Tagger.from_tagger_checkpoint(checkpoint, tagger_config)
+        else:
+            model = Tagger.from_base_encoder(base_model, tagger_config)
 
     if args is None:
         device = kwargs.pop("device", None) or (
