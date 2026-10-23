@@ -34,6 +34,7 @@ Punctuation is split off during inference and restored afterward.
 | `--iterations` | Cap the correction passes. |
 | `--keep-confidence` | Trade recall for precision. |
 | `--min-error-prob` | Leave sentences alone when the detector is unsure. |
+| `--pretokenized` | Read and print whitespace-separated benchmark input. |
 
 From Python, load a checkpoint and correct a list of sentences:
 
@@ -52,7 +53,7 @@ for state in predictor.correct_streaming(["She go to school."]):
 sentence.
 
 `gec-tagger predict` and `Predictor.correct()` accept the same inference
-parameters (`keep_confidence`, `min_error_prob`).
+parameters (`keep_confidence`, `min_error_prob`, `pretokenized`).
 
 ## Training
 
