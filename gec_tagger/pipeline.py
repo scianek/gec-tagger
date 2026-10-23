@@ -177,15 +177,17 @@ def train_tagger(
 
     data= replaces explicit pairs with a corpus to read and split: a .tsv or
     .m2 file, or a (source_path, target_path) pair of parallel files. The head
-    of a seeded shuffle becomes validation (valid_size pairs, 0 for none), and
-    unchanged pairs are kept with probability keep_ratio, so a corpus with
-    many already-correct sentences can be downsampled. The split follows the
-    training seed.
+    of a seeded shuffle becomes validation, untouched (valid_size pairs, 0 for
+    none), and unchanged pairs are kept in the training half with probability
+    keep_ratio, so a corpus with many already-correct sentences can be
+    downsampled without making the dev score unrealistic. The split follows
+    the training seed.
 
     The score is metric_for_best_model: "loss", "accuracy", "accuracy_d" or
     "f05", the edit-level F0.5 GEC is judged by.
 
-    skip_equal drops unchanged pairs, which are what teach $KEEP.
+    skip_equal drops unchanged pairs from the training half, which are what
+    teach $KEEP. Validation keeps them, so its score stays comparable.
 
     lazy=True aligns the labels without holding the tokenized corpus in
     memory, so each item is tokenized once more as it is read.
@@ -258,7 +260,9 @@ def train_tagger(
         valid_tagged = data_dir / "valid.tagged"
         if _reusing_tagged(valid_tagged, resuming):
             _notice(f"Reusing existing tagged validation file: {valid_tagged}")
-        elif _write_tagged(valid, valid_tagged, skip_equal) == 0:
+        # skip_equal is a training knob: dropping the clean sentences from a
+        # dev set would stop its score from measuring the real distribution.
+        elif _write_tagged(valid, valid_tagged, skip_equal=False) == 0:
             raise ValueError(
                 "No validation pairs survived alignment and round-trip verification."
             )

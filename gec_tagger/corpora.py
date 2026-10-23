@@ -153,12 +153,15 @@ def split_corpus(
 ) -> tuple[list[Pair], list[Pair]]:
     """Split a corpus into training and validation pairs.
 
+    The corpus is shuffled with ``random.Random(seed)`` and its head becomes
+    the validation half, untouched: whether a dev sentence is clean or
+    erroneous is part of what its score measures, so downsampling never
+    reaches it.
+
     Unchanged pairs (``source == target``, the ones that teach ``$KEEP``) are
-    kept with probability keep_ratio, which is how a corpus with many
-    already-correct sentences is downsampled. Pairs that carry an edit are
-    always kept. The survivors are shuffled with ``random.Random(seed)`` and
-    the first valid_size of them become the validation half, so the same seed
-    gives the same split.
+    then kept in the training half with probability keep_ratio, which is how a
+    corpus with many already-correct sentences is downsampled. Pairs that
+    carry an edit are always kept. The same seed gives the same split.
 
     source is a ``.tsv`` or ``.m2`` corpus file, a ``(source_path,
     target_path)`` pair of one-sentence-per-line files, or an iterable of
@@ -173,21 +176,29 @@ def split_corpus(
         raise ValueError(f"valid_size must not be negative, got {valid_size}")
 
     rng = random.Random(seed)
-    pairs: list[Pair] = []
-    for source_sentence, target_sentence in _iter_pairs(source):
-        source_sentence = source_sentence.strip()
-        target_sentence = target_sentence.strip()
-        if not source_sentence or not target_sentence:
-            continue
+    pairs = [
+        (source_sentence.strip(), target_sentence.strip())
+        for source_sentence, target_sentence in _iter_pairs(source)
+    ]
+    pairs = [
+        (source_sentence, target_sentence)
+        for source_sentence, target_sentence in pairs
+        if source_sentence and target_sentence
+    ]
+
+    rng.shuffle(pairs)
+    valid = pairs[:valid_size]
+
+    train: list[Pair] = []
+    for source_sentence, target_sentence in pairs[valid_size:]:
         unchanged = source_sentence == target_sentence
         if unchanged and rng.random() >= keep_ratio:
             continue
-        pairs.append((source_sentence, target_sentence))
+        train.append((source_sentence, target_sentence))
 
-    rng.shuffle(pairs)
-    if len(pairs) <= valid_size:
+    if not train:
         raise ValueError(
-            f"corpus holds {len(pairs)} pairs after $KEEP downsampling, which "
-            f"leaves no training pairs with valid_size={valid_size}"
+            f"no training pairs left: {len(pairs)} pairs read, "
+            f"valid_size={valid_size} and keep_ratio={keep_ratio}"
         )
-    return pairs[valid_size:], pairs[:valid_size]
+    return train, valid

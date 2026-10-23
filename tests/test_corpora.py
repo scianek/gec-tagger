@@ -19,12 +19,27 @@ def test_keep_ratio_one_keeps_every_pair():
     assert len(train) == len(EDITED + UNCHANGED) - 5
 
 
-def test_keep_ratio_zero_drops_every_unchanged_pair():
+def test_keep_ratio_zero_drops_unchanged_pairs_from_training_only():
     train, valid = split_corpus(EDITED + UNCHANGED, valid_size=5, keep_ratio=0.0)
 
-    kept = train + valid
-    assert len(kept) == len(EDITED)
-    assert all(source != target for source, target in kept)
+    assert len(valid) == 5
+    assert all(source != target for source, target in train)
+    # Every edited pair is still there, apart from the ones held out.
+    edited_in_valid = sum(1 for source, target in valid if source != target)
+    assert len(train) == len(EDITED) - edited_in_valid
+
+
+def test_validation_keeps_the_natural_clean_ratio():
+    # Half of this corpus is clean. keep_ratio=0 strips every clean pair from
+    # training, but validation has to keep the corpus's own mix, or its score
+    # would be measured on a far more erroneous distribution.
+    corpus = EDITED * 10 + UNCHANGED * 10
+    train, valid = split_corpus(corpus, valid_size=200, keep_ratio=0.0, seed=5)
+
+    assert len(valid) == 200
+    valid_clean = sum(1 for source, target in valid if source == target)
+    assert 70 <= valid_clean <= 130  # 50% of 200, worth ~100
+    assert all(source != target for source, target in train)
 
 
 def test_a_fractional_keep_ratio_keeps_about_that_share():
@@ -51,6 +66,15 @@ def test_a_different_seed_changes_the_split():
     second = split_corpus(EDITED + UNCHANGED, valid_size=5, keep_ratio=0.5, seed=2)
 
     assert first != second
+
+
+def test_validation_is_the_same_fold_whatever_the_keep_ratio():
+    folds = {
+        tuple(split_corpus(EDITED + UNCHANGED, valid_size=10, keep_ratio=ratio)[1])
+        for ratio in (0.0, 0.25, 0.5, 1.0)
+    }
+
+    assert len(folds) == 1
 
 
 def test_valid_pairs_are_held_out_of_the_training_half():
