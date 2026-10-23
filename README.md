@@ -21,6 +21,20 @@ The `onnx` and `onnx-gpu` extras install onnxruntime for CPU or CUDA.
 
 ## Inference
 
+Correct one sentence, or leave out the text to get a prompt:
+
+```bash
+gec-tagger predict runs/clang8 "He have been working here since five years."
+```
+
+Punctuation is split off during inference and restored afterward.
+
+| Flag | Purpose |
+| --- | --- |
+| `--iterations` | cap the correction passes |
+| `--keep-confidence` | trade recall for precision |
+| `--min-error-prob` | leave sentences alone when the detector is unsure |
+
 From Python, load a checkpoint and correct a list of sentences:
 
 ```python
@@ -37,12 +51,37 @@ for state in predictor.correct_streaming(["She go to school."]):
 `correct_streaming` yields each correction pass instead of only the final
 sentence.
 
-`keep_confidence` biases predictions toward precision, and `min_error_prob`
-skips sentences the detector is unsure about.
+`gec-tagger predict` and `Predictor.correct()` accept the same inference
+parameters (`keep_confidence`, `min_error_prob`).
 
 ## Training
 
-From Python:
+Training reads a flat YAML or TOML spec of `train_tagger()` arguments. Flags
+override individual values.
+
+```yaml
+data: clang8.tsv
+output_dir: runs/clang8
+base_model: answerdotai/ModernBERT-base
+max_length: 80
+keep_ratio: 0.1
+epochs: 10
+cold_epochs: 1
+batch_size: 128
+precision: bf16
+```
+
+Run it with the spec, or override settings on the command line:
+
+```bash
+gec-tagger train specs/clang8.yaml
+gec-tagger train specs/clang8.yaml --batch-size 64 --device cuda
+```
+
+`--resume` defaults to `auto`, which picks up the newest checkpoint. `true`
+refuses to start without one and `false` starts clean.
+
+From Python, `train_tagger()` takes the same settings:
 
 ```python
 from gec_tagger import read_tsv, train_tagger
@@ -84,6 +123,12 @@ Training renders `rich` progress bars. `verbose=True` shows warnings that are
 otherwise hidden.
 
 ## Export
+
+Export a checkpoint to a self-contained ONNX directory:
+
+```bash
+gec-tagger export runs/clang8 runs/clang8-onnx --quantize int8
+```
 
 `export_to_onnx` writes the graph, tokenizer and model config into one
 directory. `Predictor.from_pretrained` loads the graph when one is present.
