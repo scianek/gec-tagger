@@ -58,7 +58,12 @@ can stay out of memory. `base_model` is an encoder-only Hub checkpoint (`bert`,
 `roberta`, `deberta-v3`, `modernbert`, ...).
 
 `gec_tagger.corpora` reads M2 (CoNLL-2014, BEA-2019), two-column TSV and
-parallel text.
+parallel text. `data=` splits the corpus itself: validation is the head of a
+seeded shuffle (`valid_size` pairs, `seed`), and unchanged pairs are kept with
+probability `keep_ratio`.
+
+Pass a list to train on several corpora at once, with a `keep_ratio` or M2
+`annotator` per entry.
 
 Training freezes the encoder for `cold_epochs` and then unfreezes it. Pairs
 whose tags cannot reproduce the target are dropped, unless `verify=False`.

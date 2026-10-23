@@ -15,6 +15,7 @@ import torch
 from transformers import AutoTokenizer
 
 from .config import TaggerConfig
+from .corpora import split_corpus
 from .dataset import load_dataset
 from .modeling import Tagger
 from .predictor import Predictor
@@ -147,11 +148,14 @@ def _training_arguments(
 
 
 def train_tagger(
-    train: Pairs,
-    output_dir: PathLike,
+    train: Pairs | None = None,
+    output_dir: PathLike | None = None,
     valid: Pairs | None = None,
     args: TrainingArguments | None = None,
     *,
+    data: PathLike | tuple[PathLike, PathLike] | None = None,
+    valid_size: int = 5_000,
+    keep_ratio: float = 1.0,
     base_model: str = "roberta-base",
     max_length: int = 128,
     max_labels: int = 5_000,
@@ -162,7 +166,7 @@ def train_tagger(
     p_dropout: float = 0.0,
     **kwargs: Any,
 ) -> TrainResult:
-    """Tag, index and train on the given pairs.
+    """Tag, index and train on the given pairs, or on a corpus file.
 
     Inputs are whitespace-tokenized sentences, and any iterable works, so a
     generator keeps memory bounded. The training settings are either a ready
@@ -170,6 +174,13 @@ def train_tagger(
     ``epochs=3`` and ``save_strategy="steps"`` both work here. With valid pairs,
     checkpoints are output_dir/checkpoint-<step> directories, and
     load_best_model_at_end leaves the best-scoring model in output_dir.
+
+    data= replaces explicit pairs with a corpus to read and split: a .tsv or
+    .m2 file, or a (source_path, target_path) pair of parallel files. The head
+    of a seeded shuffle becomes validation (valid_size pairs, 0 for none), and
+    unchanged pairs are kept with probability keep_ratio, so a corpus with
+    many already-correct sentences can be downsampled. The split follows the
+    training seed.
 
     The score is metric_for_best_model: "loss", "accuracy", "accuracy_d" or
     "f05", the edit-level F0.5 GEC is judged by.
@@ -198,6 +209,23 @@ def train_tagger(
     """
     # Tokenizers' fork warnings corrupt the progress display.
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+    if output_dir is None:
+        raise TypeError("train_tagger() requires output_dir")
+    if data is not None:
+        if train is not None or valid is not None:
+            raise TypeError(
+                "pass either data= (a corpus to split) or train=/valid= pairs, not both"
+            )
+        train, valid = split_corpus(
+            data,
+            valid_size=valid_size,
+            keep_ratio=keep_ratio,
+            seed=args.seed if args is not None else kwargs.get("seed", 42),
+        )
+        valid = valid or None
+    elif train is None:
+        raise TypeError("train_tagger() requires either train= pairs or data=")
 
     output_dir = Path(output_dir)
     data_dir = output_dir / "data"

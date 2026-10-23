@@ -1,6 +1,6 @@
 from .align import align_tokens
 from .config import TaggerConfig
-from .corpora import read_m2, read_parallel_files, read_tsv
+from .corpora import read_m2, read_parallel_files, read_tsv, split_corpus
 from .dataset import TaggerDataset, load_dataset
 from .export import export_to_onnx
 from .modeling import Tagger, TaggerOutput, TaggerPredictionOutput
@@ -36,5 +36,6 @@ __all__ = [
     "read_m2",
     "read_parallel_files",
     "read_tsv",
+    "split_corpus",
     "train_tagger",
 ]

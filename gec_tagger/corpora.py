@@ -3,10 +3,17 @@ pairs, so a large corpus streams into training."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import random
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+from typing import cast
 
 Pair = tuple[str, str]
 Edit = tuple[int, int, str]
+
+#: A corpus to read: a file, a (source, target) pair of parallel files, or
+#: pairs that are already in memory.
+CorpusSource = str | Path | tuple[str | Path, str | Path] | Iterable[Pair]
 
 
 def read_parallel_files(src_path, tgt_path) -> Iterator[Pair]:
@@ -114,3 +121,73 @@ def read_m2(path, annotator: int = 0) -> Iterator[Pair]:
                 )
         if source is not None:
             yield source, _apply_edits(source, edits)
+
+
+def _iter_pairs(source: CorpusSource) -> Iterator[Pair]:
+    """Pairs from one of the forms split_corpus accepts."""
+    if isinstance(source, (str, Path)):
+        path = Path(source)
+        suffix = path.suffix.lower()
+        if suffix == ".m2":
+            return read_m2(path)
+        if suffix == ".tsv":
+            return read_tsv(path)
+        raise ValueError(
+            f"unsupported corpus file {path}: expected .tsv or .m2, or pass "
+            "(source_path, target_path) for two parallel files"
+        )
+    if (
+        isinstance(source, (tuple, list))
+        and len(source) == 2
+        and all(isinstance(item, (str, Path)) for item in source)
+    ):
+        return read_parallel_files(*source)
+    return cast(Iterator[Pair], iter(source))
+
+
+def split_corpus(
+    source: CorpusSource,
+    valid_size: int = 5_000,
+    keep_ratio: float = 1.0,
+    seed: int = 42,
+) -> tuple[list[Pair], list[Pair]]:
+    """Split a corpus into training and validation pairs.
+
+    Unchanged pairs (``source == target``, the ones that teach ``$KEEP``) are
+    kept with probability keep_ratio, which is how a corpus with many
+    already-correct sentences is downsampled. Pairs that carry an edit are
+    always kept. The survivors are shuffled with ``random.Random(seed)`` and
+    the first valid_size of them become the validation half, so the same seed
+    gives the same split.
+
+    source is a ``.tsv`` or ``.m2`` corpus file, a ``(source_path,
+    target_path)`` pair of one-sentence-per-line files, or an iterable of
+    ``(source, target)`` pairs. valid_size=0 keeps every pair for training and
+    leaves validation empty.
+
+    Returns ``(train_pairs, valid_pairs)``.
+    """
+    if not 0.0 <= keep_ratio <= 1.0:
+        raise ValueError(f"keep_ratio must be between 0 and 1, got {keep_ratio}")
+    if valid_size < 0:
+        raise ValueError(f"valid_size must not be negative, got {valid_size}")
+
+    rng = random.Random(seed)
+    pairs: list[Pair] = []
+    for source_sentence, target_sentence in _iter_pairs(source):
+        source_sentence = source_sentence.strip()
+        target_sentence = target_sentence.strip()
+        if not source_sentence or not target_sentence:
+            continue
+        unchanged = source_sentence == target_sentence
+        if unchanged and rng.random() >= keep_ratio:
+            continue
+        pairs.append((source_sentence, target_sentence))
+
+    rng.shuffle(pairs)
+    if len(pairs) <= valid_size:
+        raise ValueError(
+            f"corpus holds {len(pairs)} pairs after $KEEP downsampling, which "
+            f"leaves no training pairs with valid_size={valid_size}"
+        )
+    return pairs[valid_size:], pairs[:valid_size]
