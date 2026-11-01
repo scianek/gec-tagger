@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import tempfile
 from pathlib import Path
 
 import torch
@@ -66,7 +67,7 @@ class _ExportWrapper(nn.Module):
 
 def _export_graph(
     wrapper: _ExportWrapper,
-    output_path: Path,
+    output: Path,
     opset_version: int,
 ) -> None:
     seq_len = min(8, wrapper.model.config.max_length)
@@ -89,7 +90,7 @@ def _export_graph(
         torch.onnx.export(
             wrapper,
             (input_ids, attention_mask),
-            str(output_path),
+            output,
             **export_kwargs,
         )
 
@@ -151,14 +152,15 @@ def export_to_onnx(
     if quantize == "fp16":
         wrapper = wrapper.half()
 
-    model_path = output_dir / MODEL_FILE
-    _export_graph(wrapper, model_path, opset_version=opset_version)
-
     if quantize == "int8":
-        int8_path = output_dir / INT8_MODEL_FILE
-        _quantize_int8(onnx_module, model_path, int8_path)
-        # One model file per directory, so loading it is never ambiguous.
-        model_path.unlink()
+        # The fp32 graph is only an intermediate. Keeping it in the temp
+        # directory leaves just the int8 model in output_dir.
+        with tempfile.TemporaryDirectory(prefix="gec-tagger-onnx-") as scratch:
+            fp32_path = Path(scratch) / MODEL_FILE
+            _export_graph(wrapper, fp32_path, opset_version=opset_version)
+            _quantize_int8(onnx_module, fp32_path, output_dir / INT8_MODEL_FILE)
+    else:
+        _export_graph(wrapper, output_dir / MODEL_FILE, opset_version=opset_version)
 
     model.config.save_pretrained(output_dir)
     tokenizer.save_pretrained(output_dir)
