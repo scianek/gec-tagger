@@ -16,8 +16,8 @@ pip install git+https://github.com/scianek/gec-tagger.git
 uv add git+https://github.com/scianek/gec-tagger.git
 ```
 
-The `onnx` and `onnx-gpu` extras install onnxruntime for CPU or CUDA.
-`uv sync --extra dev` installs pytest and ruff.
+The `onnx` and `onnx-gpu` extras install onnxruntime for CPU or CUDA, and `eval`
+adds M2 and ERRANT scoring. `uv sync --extra dev` installs pytest and ruff.
 
 ## Inference
 
@@ -128,6 +128,44 @@ stopped on.
 
 Training renders `rich` progress bars. `verbose=True` shows warnings that are
 otherwise hidden.
+
+## Evaluation
+
+Score a checkpoint against an M2 file:
+
+```bash
+gec-tagger eval runs/clang8 --m2 dev.m2 --metric errant
+```
+
+| Flag | Purpose |
+| --- | --- |
+| `--limit` | score only the first N sentences |
+| `--output` | write the corrected sentences |
+| `--beta` | set the F-beta recall weight |
+| `--iterations` | cap the correction passes |
+| `--tune` | search both thresholds for the best score |
+| `--keep-confidence-grid` | grid for `--tune` |
+| `--min-error-prob-grid` | grid for `--tune` |
+
+From Python:
+
+```python
+from gec_tagger import evaluate_checkpoint, score_hypotheses
+
+result = evaluate_checkpoint(
+    "runs/clang8", "dev.m2", metric="errant", limit=200
+)
+score_hypotheses(["He has two apples ."], "dev.m2")
+```
+
+`evaluate` scores a loaded `Predictor`, and `score_hypotheses` scores sentences
+produced elsewhere.
+
+`metric` is `"m2"` (MaxMatch) or `"errant"`. `predictions_out=` writes the
+corrected sentences.
+
+`tune_inference_params` finds the threshold pair with the best score and sets it
+on the predictor.
 
 ## Export
 

@@ -1,0 +1,338 @@
+"""Score a checkpoint, or saved hypotheses, against an M2 gold file.
+
+The official M2 (MaxMatch) and ERRANT scorers live in the separate
+``gec-scorer`` package, imported on first use so training and inference never
+pay for its spaCy dependency.
+
+Sources in an M2 file are already whitespace-tokenized, and both scorers
+compare whitespace-split token sequences. Evaluation therefore always runs the
+predictor with ``pretokenized=True``: tokenizing the source a second time moves
+quotes and punctuation off the tokens the gold edits are indexed against, and
+almost no edit can match any more.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
+
+    from .predictor import Predictor
+
+__all__ = [
+    "METRICS",
+    "EvaluationResult",
+    "TuningResult",
+    "TuningTrial",
+    "evaluate",
+    "evaluate_checkpoint",
+    "score_hypotheses",
+    "tune_inference_params",
+]
+
+METRICS = ("m2", "errant")
+
+#: Default sweep for tune_inference_params(): the values this project's
+#: checkpoints were tuned over, extended at the conservative end.
+DEFAULT_KEEP_CONFIDENCE_GRID = (0.0, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40)
+DEFAULT_MIN_ERROR_PROB_GRID = (0.0, 0.35, 0.40, 0.45, 0.50, 0.55)
+
+# An M2 block is a source sentence with its annotations, separated from the
+# next one by a blank line.
+_BLOCK_SEPARATOR = re.compile(r"\n[ \t]*\n")
+
+
+def _import_scorer():
+    try:
+        import gec_scorer
+    except ImportError as error:
+        raise ImportError(
+            "evaluation needs the 'gec-scorer' package: install it with "
+            "pip install 'gec-tagger[eval]'"
+        ) from error
+    return gec_scorer
+
+
+def _check_metric(metric: str) -> None:
+    if metric not in METRICS:
+        raise ValueError(f"unknown metric {metric!r}; choose from {', '.join(METRICS)}")
+
+
+def _read_m2_text(m2: str | Path) -> str:
+    if isinstance(m2, Path):
+        return _import_scorer().io.read_text(m2)
+    if "\n" in m2 or m2.lstrip().startswith("S "):
+        return m2
+    if not Path(m2).is_file():
+        raise FileNotFoundError(f"M2 file not found: {m2!r}")
+    return _import_scorer().io.read_text(m2)
+
+
+def _limit_blocks(text: str, limit: int) -> str:
+    if limit < 1:
+        raise ValueError(f"limit must be at least 1, got {limit}")
+    blocks = [block for block in _BLOCK_SEPARATOR.split(text.strip()) if block.strip()]
+    return "\n\n".join(blocks[:limit]) + "\n"
+
+
+def _write_predictions(path: str | Path, hypotheses: Sequence[str]) -> None:
+    Path(path).write_text(
+        "".join(f"{sentence}\n" for sentence in hypotheses), encoding="utf-8"
+    )
+
+
+@dataclass(frozen=True)
+class EvaluationResult:
+    """Edit counts plus the scores and timings derived from them.
+
+    A system that proposes no edits has precision 1.0, and a reference with no
+    edits gives recall 1.0.
+    """
+
+    metric: str
+    beta: float
+    tp: int
+    fp: int
+    fn: int
+    n_sentences: int
+    n_tokens: int = 0
+    seconds: float = 0.0
+
+    @property
+    def proposed(self) -> int:
+        return self.tp + self.fp
+
+    @property
+    def gold(self) -> int:
+        return self.tp + self.fn
+
+    @property
+    def precision(self) -> float:
+        return self.tp / self.proposed if self.proposed else 1.0
+
+    @property
+    def recall(self) -> float:
+        return self.tp / self.gold if self.gold else 1.0
+
+    @property
+    def f_beta(self) -> float:
+        precision, recall = self.precision, self.recall
+        if precision + recall == 0.0:
+            return 0.0
+        beta_squared = self.beta * self.beta
+        return (
+            (1 + beta_squared)
+            * precision
+            * recall
+            / (beta_squared * precision + recall)
+        )
+
+    @property
+    def tokens_per_second(self) -> float | None:
+        return self.n_tokens / self.seconds if self.seconds > 0 else None
+
+
+@dataclass(frozen=True)
+class TuningTrial:
+    """One (keep_confidence, min_error_prob) pair of a tuning sweep."""
+
+    keep_confidence: float
+    min_error_prob: float
+    result: EvaluationResult
+
+
+@dataclass(frozen=True)
+class TuningResult:
+    metric: str
+    beta: float
+    keep_confidence: float
+    min_error_prob: float
+    best: EvaluationResult
+    trials: tuple[TuningTrial, ...]
+
+
+def _score(
+    hypotheses: Sequence[str],
+    m2_text: str,
+    metric: str,
+    beta: float,
+    n_tokens: int,
+    seconds: float,
+) -> EvaluationResult:
+    counts = _import_scorer().count_edits(
+        list(hypotheses), m2_text, metric=metric, beta=beta
+    )
+    return EvaluationResult(
+        metric=metric,
+        beta=beta,
+        tp=counts.tp,
+        fp=counts.fp,
+        fn=counts.fn,
+        n_sentences=len(hypotheses),
+        n_tokens=n_tokens,
+        seconds=seconds,
+    )
+
+
+def evaluate(
+    predictor: Predictor,
+    m2: str | Path,
+    *,
+    metric: str = "m2",
+    beta: float = 0.5,
+    limit: int | None = None,
+    predictions_out: str | Path | None = None,
+) -> EvaluationResult:
+    """Correct every source sentence of an M2 file and score the result.
+
+    m2 is a path, a gzipped path or M2 text. Limit scores only the first
+    blocks. predictions_out writes the corrected sentences for inspection.
+    """
+    _check_metric(metric)
+    text = _read_m2_text(m2)
+    if limit is not None:
+        text = _limit_blocks(text, limit)
+    sources = _import_scorer().parse_m2(text)[0]
+
+    started = time.perf_counter()
+    results = predictor.correct(sources, pretokenized=True)
+    seconds = time.perf_counter() - started
+
+    hypotheses = [result.corrected for result in results]
+    if predictions_out is not None:
+        _write_predictions(predictions_out, hypotheses)
+
+    n_tokens = sum(len(sentence.split()) for sentence in sources)
+    return _score(hypotheses, text, metric, beta, n_tokens, seconds)
+
+
+def evaluate_checkpoint(
+    checkpoint: str | Path,
+    m2: str | Path,
+    *,
+    metric: str = "m2",
+    beta: float = 0.5,
+    limit: int | None = None,
+    predictions_out: str | Path | None = None,
+    batch_size: int = 128,
+    n_iterations: int = 5,
+    keep_confidence: float = 0.0,
+    min_error_prob: float = 0.0,
+    device: torch.device | None = None,
+) -> EvaluationResult:
+    """Load a checkpoint (PyTorch or ONNX) and call evaluate() on it."""
+    from .predictor import Predictor
+
+    predictor = Predictor.from_pretrained(
+        str(checkpoint),
+        batch_size=batch_size,
+        n_iterations=n_iterations,
+        keep_confidence=keep_confidence,
+        min_error_prob=min_error_prob,
+        device=device,
+    )
+    return evaluate(
+        predictor,
+        m2,
+        metric=metric,
+        beta=beta,
+        limit=limit,
+        predictions_out=predictions_out,
+    )
+
+
+def score_hypotheses(
+    hypotheses: Sequence[str],
+    m2: str | Path,
+    *,
+    metric: str = "m2",
+    beta: float = 0.5,
+    limit: int | None = None,
+) -> EvaluationResult:
+    """Score sentences produced elsewhere, without loading a model.
+
+    hypotheses holds one tokenized sentence per source sentence of the M2
+    file, the format predictions_out uses.
+    """
+    _check_metric(metric)
+    text = _read_m2_text(m2)
+    sentences = list(hypotheses)
+    if limit is not None:
+        text = _limit_blocks(text, limit)
+        sentences = sentences[:limit]
+    return _score(sentences, text, metric, beta, n_tokens=0, seconds=0.0)
+
+
+def tune_inference_params(
+    predictor: Predictor,
+    m2: str | Path,
+    *,
+    metric: str = "m2",
+    beta: float = 0.5,
+    limit: int | None = None,
+    keep_confidence_grid: Sequence[float] = DEFAULT_KEEP_CONFIDENCE_GRID,
+    min_error_prob_grid: Sequence[float] = DEFAULT_MIN_ERROR_PROB_GRID,
+    predictions_out: str | Path | None = None,
+    on_trial: Callable[[TuningTrial], None] | None = None,
+) -> TuningResult:
+    """Sweep keep_confidence and min_error_prob on an M2 file.
+
+    Every pair of the grids is scored, and the best F-beta wins. Ties keep the
+    first pair that reached the score, which is the least conservative one.
+    The predictor is left at the winning settings, so its corrections can be
+    inspected right after. predictions_out is written once, from the winner.
+
+    on_trial is called after each evaluation, with its pair and result, for
+    progress reporting.
+    """
+    _check_metric(metric)
+    if not keep_confidence_grid or not min_error_prob_grid:
+        raise ValueError("both parameter grids must hold at least one value")
+
+    trials: list[TuningTrial] = []
+    best: TuningTrial | None = None
+
+    for keep_confidence in keep_confidence_grid:
+        for min_error_prob in min_error_prob_grid:
+            predictor.keep_confidence = keep_confidence
+            predictor.min_error_prob = min_error_prob
+            result = evaluate(predictor, m2, metric=metric, beta=beta, limit=limit)
+            trial = TuningTrial(
+                keep_confidence=keep_confidence,
+                min_error_prob=min_error_prob,
+                result=result,
+            )
+            trials.append(trial)
+            if on_trial is not None:
+                on_trial(trial)
+            if best is None or result.f_beta > best.result.f_beta:
+                best = trial
+
+    assert best is not None  # the grids are non-empty, so a trial always runs
+
+    predictor.keep_confidence = best.keep_confidence
+    predictor.min_error_prob = best.min_error_prob
+    if predictions_out is not None:
+        evaluate(
+            predictor,
+            m2,
+            metric=metric,
+            beta=beta,
+            limit=limit,
+            predictions_out=predictions_out,
+        )
+
+    return TuningResult(
+        metric=metric,
+        beta=beta,
+        keep_confidence=best.keep_confidence,
+        min_error_prob=best.min_error_prob,
+        best=best.result,
+        trials=tuple(trials),
+    )

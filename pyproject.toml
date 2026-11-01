@@ -37,6 +37,9 @@ Issues = "https://github.com/scianek/gec-tagger/issues"
 gec-tagger = "gec_tagger.cli:main"
 
 [project.optional-dependencies]
+eval = [
+    "gec-scorer @ git+https://github.com/scianek/gec-scorer",
+]
 onnx = [
     "onnx>=1.14.0",
     "onnxruntime>=1.16.0",
@@ -57,11 +60,17 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["gec_tagger"]
 
+[tool.hatch.metadata]
+allow-direct-references = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
 [tool.pyright]
 include = ["gec_tagger"]
+
+[tool.uv]
+index-strategy = "unsafe-best-match"
 
 [[tool.uv.index]]
 url = "https://download.pytorch.org/whl/cu124"

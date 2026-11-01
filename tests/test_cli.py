@@ -11,8 +11,10 @@ from typing import ClassVar
 import pytest
 
 from gec_tagger import cli, pipeline
+from gec_tagger import evaluation as evaluation_module
 from gec_tagger import export as export_module
 from gec_tagger import predictor as predictor_module
+from gec_tagger.evaluation import EvaluationResult, TuningResult, TuningTrial
 
 
 def _parse(argv):
@@ -51,10 +53,10 @@ class StubPredictor:
         )
 
 
-def test_parser_exposes_the_three_subcommands():
+def test_parser_exposes_the_subcommands():
     parser = cli._parser()
 
-    for name in ("train", "predict", "export"):
+    for name in ("train", "predict", "eval", "export"):
         assert name in parser._subparsers._group_actions[0].choices
 
 
@@ -441,7 +443,142 @@ def test_export_defaults_to_fp32(tmp_path, monkeypatch):
     assert seen["quantize"] is None
 
 
-@pytest.mark.parametrize("argv", [["predict"], ["export", "only-one"], ["train"]])
+def _eval_setup(monkeypatch, tmp_path):
+    """A stub predictor and a gold file, for the eval command."""
+    m2 = tmp_path / "dev.m2"
+    m2.write_text(
+        "S He have car .\nA 1 2|||Vt|||has|||REQUIRED|||-NONE-|||0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(predictor_module, "Predictor", StubPredictor)
+    return m2
+
+
+def test_eval_prints_the_score(monkeypatch, capsys, tmp_path):
+    m2 = _eval_setup(monkeypatch, tmp_path)
+    seen = {}
+    score = EvaluationResult(
+        metric="errant",
+        beta=0.5,
+        tp=34,
+        fp=12,
+        fn=8,
+        n_sentences=204,
+        n_tokens=1_234,
+        seconds=0.5,
+    )
+    monkeypatch.setattr(
+        evaluation_module,
+        "evaluate",
+        lambda predictor, path, **kwargs: (
+            seen.update({"path": path, **kwargs}) or score
+        ),
+    )
+
+    assert (
+        cli.main(
+            [
+                "eval",
+                "runs/exp1",
+                "--m2",
+                str(m2),
+                "--metric",
+                "errant",
+                "--limit",
+                "200",
+                "--output",
+                str(tmp_path / "hyp.txt"),
+            ]
+        )
+        == 0
+    )
+
+    out = capsys.readouterr().out
+    # (1 + 0.25) * p * r / (0.25 * p + r) over the counts
+    assert "ERRANT F0.5 = 75.22" in out
+    assert "P = 73.91" in out
+    assert "R = 80.95" in out
+    assert "204 sentences | 1,234 tokens | 2,468 tok/s" in out
+    assert seen["path"] == m2
+    assert seen["metric"] == "errant"
+    assert seen["limit"] == 200
+    assert seen["predictions_out"] == tmp_path / "hyp.txt"
+    assert StubPredictor.seen_kwargs["checkpoint"] == Path("runs/exp1")
+
+
+def test_eval_tune_reports_improvements_and_the_best_pair(
+    monkeypatch, capsys, tmp_path
+):
+    m2 = _eval_setup(monkeypatch, tmp_path)
+    weak = TuningTrial(
+        keep_confidence=0.0,
+        min_error_prob=0.0,
+        result=EvaluationResult(
+            metric="m2", beta=0.5, tp=4, fp=4, fn=4, n_sentences=10
+        ),
+    )
+    strong = TuningTrial(
+        keep_confidence=0.25,
+        min_error_prob=0.45,
+        result=EvaluationResult(
+            metric="m2", beta=0.5, tp=8, fp=1, fn=1, n_sentences=10
+        ),
+    )
+    tuned = TuningResult(
+        metric="m2",
+        beta=0.5,
+        keep_confidence=0.25,
+        min_error_prob=0.45,
+        best=strong.result,
+        trials=(weak, strong),
+    )
+    calls = {}
+
+    def fake_tune(predictor, path, **kwargs):
+        calls.update(kwargs)
+        for trial in tuned.trials:
+            kwargs["on_trial"](trial)
+        return tuned
+
+    monkeypatch.setattr(evaluation_module, "tune_inference_params", fake_tune)
+
+    assert (
+        cli.main(
+            [
+                "eval",
+                "runs/exp1",
+                "--m2",
+                str(m2),
+                "--tune",
+                "--keep-confidence-grid",
+                "0",
+                "0.25",
+                "--min-error-prob-grid",
+                "0",
+                "0.45",
+            ]
+        )
+        == 0
+    )
+
+    out = capsys.readouterr().out
+    assert calls["keep_confidence_grid"] == [0.0, 0.25]
+    assert calls["min_error_prob_grid"] == [0.0, 0.45]
+    assert out.count("keep_confidence=") == 3  # both trials, then the best
+    assert "best: keep_confidence=0.25 min_error_prob=0.45" in out
+
+
+def test_eval_reports_a_missing_gold_file(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(predictor_module, "Predictor", StubPredictor)
+
+    assert cli.main(["eval", "runs/exp1", "--m2", str(tmp_path / "nope.m2")]) == 1
+    assert "M2 file not found" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["predict"], ["export", "only-one"], ["train"], ["eval", "runs/exp1"]],
+)
 def test_missing_arguments_are_usage_errors(argv):
     with pytest.raises(SystemExit) as excinfo:
         cli.main(argv)
