@@ -122,6 +122,10 @@ Settings not listed here pass through to `TrainingArguments`, including
 model, optimizer and RNG state. A mid-epoch checkpoint resumes at the batch it
 stopped on.
 
+- `load_dataset` caches the subword alignment in `<name>.aligned.pt`
+  (`cache=False` turns that off).
+- `lazy=True` keeps the tokenized corpus out of memory.
+
 Training renders `rich` progress bars. `verbose=True` shows warnings that are
 otherwise hidden.
 
