@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import pickle
+import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import cast
@@ -12,36 +15,45 @@ from transformers import PreTrainedTokenizerBase
 
 from .vocab import VocabConfig
 
+#: Written next to "<corpus>.tagged" once the subword alignment is built, so a
+#: restart loads tensors instead of tokenizing the whole corpus again.
+CACHE_SUFFIX = ".aligned.pt"
+_CACHE_VERSION = 1
+
+# The three detection labels, as local codes the cache can store in a byte.
+# encode_labels() maps them to the vocabulary's ids, like string labels were.
+_D_TAGS = ("<PAD>", "$CORRECT", "$INCORRECT")
+_PAD_CODE, _CORRECT_CODE, _INCORRECT_CODE = 0, 1, 2
+
 
 class TaggerDataset(Dataset):
     """Items hold input_ids, attention_mask, labels, d_labels and word_masks
-    (1 at the first subword of each word). Labels stay strings until
-    encode_labels() is called.
+    (1 at the first subword of each word).
 
-    Pass input_ids/attention_mask to reuse an earlier tokenization. Without
-    them every item is tokenized on the fly.
-
-    gold_tags() recovers string tags after encoding and keeps the id-to-tag
-    map instead of a second copy of the labels.
+    labels are ids into tag_table until encode_labels() maps them to the
+    vocabulary's label ids. The d_labels are the config's detection ids. Pass
+    input_ids/attention_mask to reuse an earlier tokenization.
     """
 
     def __init__(
         self,
         srcs: list[list[str]],
-        labels: list[list[str]],
-        d_labels: list[list[str]],
-        word_masks: list[list[int]],
+        tag_table: list[str],
+        labels: torch.Tensor,
+        d_label_ids: torch.Tensor,
+        word_masks: torch.Tensor,
         tokenizer: PreTrainedTokenizerBase,
         max_length: int = 128,
         input_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
     ):
-        assert len(srcs) == len(labels) == len(d_labels) == len(word_masks), (
+        assert len(srcs) == len(labels) == len(d_label_ids) == len(word_masks), (
             "All input lists must have the same length."
         )
         self.srcs = srcs
+        self.tag_table = tag_table
         self.labels = labels
-        self.d_labels = d_labels
+        self.d_label_ids = d_label_ids
         self.word_masks = word_masks
         self.tokenizer = tokenizer
         self.max_length = max_length
@@ -72,19 +84,22 @@ class TaggerDataset(Dataset):
         return {
             "input_ids": input_ids,
             "attention_mask": attention_mask,
-            "labels": torch.tensor(self.labels[idx]),
-            "d_labels": torch.tensor(self.d_labels[idx]),
-            "word_masks": torch.tensor(self.word_masks[idx]),
+            "labels": self.labels[idx].long(),
+            "d_labels": self.d_label_ids[idx].long(),
+            "word_masks": self.word_masks[idx].long(),
         }
 
     def encode_labels(self, vocab: VocabConfig) -> None:
         oov_id = vocab.label2id["<OOV>"]
-        self.labels = [
-            [vocab.label2id.get(str(label), oov_id) for label in seq] for seq in self.labels
-        ]
-        self.d_labels = [
-            [vocab.d_label2id[str(label)] for label in seq] for seq in self.d_labels
-        ]
+        mapping = torch.tensor(
+            [vocab.label2id.get(tag, oov_id) for tag in self.tag_table],
+            dtype=torch.long,
+        )
+        self.labels = mapping[self.labels.long()]
+        d_mapping = torch.tensor(
+            [vocab.d_label2id[tag] for tag in _D_TAGS], dtype=torch.long
+        )
+        self.d_label_ids = d_mapping[self.d_label_ids.long()]
         self.id2label = {label_id: label for label, label_id in vocab.label2id.items()}
         self._encoded = True
 
@@ -95,27 +110,41 @@ class TaggerDataset(Dataset):
         assert self._encoded and self.id2label is not None, (
             "Call encode_labels(vocab) before reading gold tags."
         )
-        positions = [i for i, mask in enumerate(self.word_masks[idx]) if mask]
-        tags = [self.id2label[int(self.labels[idx][pos])] for pos in positions]
+        positions = self.word_masks[idx].nonzero(as_tuple=True)[0]
+        tags = [self.id2label[int(self.labels[idx, pos])] for pos in positions]
         return self.srcs[idx][: len(tags)], tags
 
     def label_frequencies(
         self,
         exclude: list[str] | None = None,
     ) -> tuple[Counter, Counter]:
-        """Count tags over the string labels. Must run before encode_labels()."""
+        """Count tags over tag_table ids. Must run before encode_labels()."""
         assert not self._encoded, (
             "label_frequencies() must be called before encode_labels() "
             "since it operates on string labels."
         )
         excluded = set(exclude or [])
-        flat_labels = [
-            label for seq in self.labels for label in seq if label not in excluded
-        ]
-        flat_d = [
-            label for seq in self.d_labels for label in seq if label not in excluded
-        ]
-        return Counter(flat_labels), Counter(flat_d)
+        label_counts = torch.bincount(
+            self.labels.reshape(-1).long(), minlength=len(self.tag_table)
+        )
+        d_counts = torch.bincount(
+            self.d_label_ids.reshape(-1).long(), minlength=len(_D_TAGS)
+        )
+        frequencies = Counter(
+            {
+                tag: int(count)
+                for tag, count in zip(self.tag_table, label_counts.tolist())
+                if count and tag not in excluded
+            }
+        )
+        d_frequencies = Counter(
+            {
+                tag: int(count)
+                for tag, count in zip(_D_TAGS, d_counts.tolist())
+                if count and tag not in excluded
+            }
+        )
+        return frequencies, d_frequencies
 
 
 def align_labels_to_subwords(
@@ -130,22 +159,41 @@ def align_labels_to_subwords(
     pad_tag: str = "<PAD>",
     lazy: bool = False,
 ) -> tuple[
-    list[list[str]],
-    list[list[str]],
-    list[list[int]],
+    list[str],
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
     torch.Tensor | None,
     torch.Tensor | None,
 ]:
     """Put each word's tag on its first subword. Later subwords, specials and
     padding get pad_tag with word_mask 0.
 
-    Returns (d_labels, labels, word_masks, input_ids, attention_mask). The ids
-    are kept so the dataset doesn't tokenize again. lazy=True drops them to
-    keep large corpora out of memory and tokenizes each item when it is read.
+    Returns (tag_table, label_ids, d_label_ids, word_masks, input_ids,
+    attention_mask). The d_label_ids are local codes that encode_labels() maps to
+    the vocabulary. lazy=True drops the token ids to keep big corpora out of
+    memory and tokenizes each item as it is read.
     """
-    d_labels_out: list[list[str]] = []
-    labels_out: list[list[str]] = []
-    word_masks_out: list[list[int]] = []
+    tag_table: list[str] = []
+    tag_ids: dict[str, int] = {}
+
+    def tag_id(tag: str) -> int:
+        if tag not in tag_ids:
+            tag_ids[tag] = len(tag_table)
+            tag_table.append(tag)
+        return tag_ids[tag]
+
+    pad_id = tag_id(pad_tag)
+    # Registered up front so the table starts with the reserved tags in a
+    # stable order, which keeps cache files comparable across runs.
+    tag_id(keep_tag)
+    tag_id(correct_tag)
+    tag_id(incorrect_tag)
+
+    n_items = len(srcs)
+    labels = torch.full((n_items, max_length), pad_id, dtype=torch.int32)
+    d_labels = torch.full((n_items, max_length), _PAD_CODE, dtype=torch.uint8)
+    word_masks = torch.zeros((n_items, max_length), dtype=torch.uint8)
     input_ids_batches: list[torch.Tensor] = []
     attention_mask_batches: list[torch.Tensor] = []
 
@@ -169,39 +217,54 @@ def align_labels_to_subwords(
             is_split_into_words=True,
         )
 
+        batch_labels: list[list[int]] = []
+        batch_d_labels: list[list[int]] = []
+        batch_masks: list[list[int]] = []
         for i, wlabels in enumerate(batch_wlabels):
-            labels: list[str] = []
-            d_labels: list[str] = []
-            word_mask: list[int] = []
-            prev_word_idx = None
+            row = [pad_id] * max_length
+            d_row = [_PAD_CODE] * max_length
+            mask_row = [0] * max_length
+            previous_word_idx = None
+            seen_word = False
 
-            for word_idx in encoded.word_ids(i):
+            for position, word_idx in enumerate(encoded.word_ids(i)):
                 if word_idx is None:
-                    labels.append(pad_tag)
-                    d_labels.append(pad_tag)
-                    word_mask.append(0)
-                elif word_idx != prev_word_idx:
+                    # The trailing [SEP] and every padding slot follow the
+                    # words, so there is nothing left to write.
+                    if seen_word:
+                        break
+                    continue
+                seen_word = True
+                if word_idx != previous_word_idx:
                     tag = wlabels[word_idx]
-                    labels.append(tag)
-                    d_labels.append(incorrect_tag if tag != keep_tag else correct_tag)
-                    word_mask.append(1)
-                else:
-                    labels.append(pad_tag)
-                    d_labels.append(pad_tag)
-                    word_mask.append(0)
+                    row[position] = tag_id(tag)
+                    d_row[position] = (
+                        _CORRECT_CODE if tag == keep_tag else _INCORRECT_CODE
+                    )
+                    mask_row[position] = 1
+                previous_word_idx = word_idx
 
-                prev_word_idx = word_idx
+            batch_labels.append(row)
+            batch_d_labels.append(d_row)
+            batch_masks.append(mask_row)
 
-            labels_out.append(labels)
-            d_labels_out.append(d_labels)
-            word_masks_out.append(word_mask)
+        batch_end = batch_start + len(batch_labels)
+        labels[batch_start:batch_end] = torch.tensor(
+            batch_labels, dtype=torch.int32
+        )
+        d_labels[batch_start:batch_end] = torch.tensor(
+            batch_d_labels, dtype=torch.uint8
+        )
+        word_masks[batch_start:batch_end] = torch.tensor(
+            batch_masks, dtype=torch.uint8
+        )
 
         if not lazy:
             input_ids_batches.append(cast(torch.Tensor, encoded["input_ids"]))
             attention_mask_batches.append(cast(torch.Tensor, encoded["attention_mask"]))
 
     if lazy:
-        return d_labels_out, labels_out, word_masks_out, None, None
+        return tag_table, labels, d_labels, word_masks, None, None
 
     if input_ids_batches:
         input_ids = torch.cat(input_ids_batches, dim=0)
@@ -210,7 +273,7 @@ def align_labels_to_subwords(
         input_ids = torch.empty((0, max_length), dtype=torch.long)
         attention_mask = torch.empty((0, max_length), dtype=torch.long)
 
-    return d_labels_out, labels_out, word_masks_out, input_ids, attention_mask
+    return tag_table, labels, d_labels, word_masks, input_ids, attention_mask
 
 
 def load_tagger_file(
@@ -234,31 +297,152 @@ def load_tagger_file(
     return srcs, word_labels
 
 
+def _cache_key(
+    path: Path, tokenizer: PreTrainedTokenizerBase, max_length: int, lazy: bool
+) -> dict:
+    stat = path.stat()
+    return {
+        "version": _CACHE_VERSION,
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "tokenizer": getattr(tokenizer, "name_or_path", "")
+        or type(tokenizer).__name__,
+        "tokenizer_size": len(tokenizer),
+        "max_length": max_length,
+        "lazy": lazy,
+    }
+
+
+def _read_cache(cache_path: Path, key: dict):
+    if not cache_path.is_file():
+        return None
+    try:
+        payload = torch.load(cache_path, map_location="cpu", weights_only=True)
+    except (OSError, RuntimeError, ValueError, EOFError, pickle.UnpicklingError):
+        return None
+    if not isinstance(payload, dict) or payload.get("key") != key:
+        return None
+    try:
+        srcs = [line.split() for line in payload["srcs"].split("\n")]
+        labels = payload["labels"]
+        if len(srcs) != len(labels):
+            return None
+        return (
+            payload["tag_table"],
+            labels,
+            payload["d_labels"],
+            payload["word_masks"],
+            payload["input_ids"],
+            payload["attention_mask"],
+            srcs,
+        )
+    except (KeyError, AttributeError, TypeError):
+        return None
+
+
+def _write_cache(
+    cache_path: Path,
+    key: dict,
+    tag_table: list[str],
+    labels: torch.Tensor,
+    d_labels: torch.Tensor,
+    word_masks: torch.Tensor,
+    input_ids: torch.Tensor | None,
+    attention_mask: torch.Tensor | None,
+    srcs: list[list[str]],
+) -> None:
+    """Write through a temp file, so an interrupted run leaves no half cache.
+
+    A cache that cannot be written is not an error.
+    """
+    payload = {
+        "key": key,
+        "tag_table": tag_table,
+        "labels": labels,
+        "d_labels": d_labels,
+        "word_masks": word_masks,
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "srcs": "\n".join(" ".join(tokens) for tokens in srcs),
+    }
+    try:
+        handle, tmp_name = tempfile.mkstemp(
+            dir=cache_path.parent, prefix=cache_path.name + ".", suffix=".tmp"
+        )
+    except OSError:
+        return
+    os.close(handle)
+    tmp_path = Path(tmp_name)
+    try:
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, cache_path)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+
+
 def load_dataset(
     path: str | Path,
     tokenizer: PreTrainedTokenizerBase,
     max_length: int = 128,
     batch_size: int = 50_000,
     lazy: bool = False,
+    cache: bool = True,
 ) -> TaggerDataset:
     """Load a tagger-format file and align it to subwords.
 
-    lazy=True aligns the labels without keeping the tokenized tensors, at the
-    cost of tokenizing every item again during training.
+    cache=True reuses the alignment written next to the file by an earlier
+    run, as long as the corpus, the tokenizer, max_length and lazy are
+    unchanged.
     """
+    path = Path(path)
+    cache_path = path.with_name(path.name + CACHE_SUFFIX)
+    key = _cache_key(path, tokenizer, max_length, lazy) if cache else None
+
+    if key is not None:
+        cached = _read_cache(cache_path, key)
+        if cached is not None:
+            tag_table, labels, d_labels, word_masks, input_ids, attention_mask, srcs = cached
+            print(f"· Using cached alignment: {cache_path.name}")
+            return TaggerDataset(
+                srcs=srcs,
+                tag_table=tag_table,
+                labels=labels,
+                d_label_ids=d_labels,
+                word_masks=word_masks,
+                tokenizer=tokenizer,
+                max_length=max_length,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+            )
+
     srcs, word_labels = load_tagger_file(path)
-    d_labels, labels, word_masks, input_ids, attention_mask = align_labels_to_subwords(
-        srcs,
-        word_labels,
-        tokenizer=tokenizer,
-        max_length=max_length,
-        batch_size=batch_size,
-        lazy=lazy,
+    tag_table, labels, d_labels, word_masks, input_ids, attention_mask = (
+        align_labels_to_subwords(
+            srcs,
+            word_labels,
+            tokenizer=tokenizer,
+            max_length=max_length,
+            batch_size=batch_size,
+            lazy=lazy,
+        )
     )
+    if key is not None:
+        _write_cache(
+            cache_path,
+            key,
+            tag_table,
+            labels,
+            d_labels,
+            word_masks,
+            input_ids,
+            attention_mask,
+            srcs,
+        )
     return TaggerDataset(
         srcs=srcs,
+        tag_table=tag_table,
         labels=labels,
-        d_labels=d_labels,
+        d_label_ids=d_labels,
         word_masks=word_masks,
         tokenizer=tokenizer,
         max_length=max_length,
