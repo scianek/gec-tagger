@@ -1,4 +1,5 @@
-"""Encoder-only GEC tagger: corpora readers, training, inference, ONNX export.
+"""Encoder-only GEC tagger: corpora readers, training, inference, ONNX export
+and M2/ERRANT evaluation.
 """
 
 from __future__ import annotations
@@ -12,6 +13,15 @@ from .corpora import (
     read_tsv,
     resolve_dataset_source,
     split_corpus,
+)
+from .evaluation import (
+    EvaluationResult,
+    TuningResult,
+    TuningTrial,
+    evaluate,
+    evaluate_checkpoint,
+    score_hypotheses,
+    tune_inference_params,
 )
 from .tokenize import detokenize_sentence, tokenize_sentence
 
@@ -34,6 +44,7 @@ if TYPE_CHECKING:
 __all__ = [
     "CorrectionResult",
     "EditSpan",
+    "EvaluationResult",
     "IterationState",
     "Predictor",
     "Tagger",
@@ -44,10 +55,14 @@ __all__ = [
     "TrainResult",
     "Trainer",
     "TrainingArguments",
+    "TuningResult",
+    "TuningTrial",
     "VocabConfig",
     "align_tokens",
     "build_vocab_from_frequencies",
     "detokenize_sentence",
+    "evaluate",
+    "evaluate_checkpoint",
     "export_to_onnx",
     "load_dataset",
     "load_vocab_from_labels_file",
@@ -55,9 +70,11 @@ __all__ = [
     "read_parallel_files",
     "read_tsv",
     "resolve_dataset_source",
+    "score_hypotheses",
     "split_corpus",
     "tokenize_sentence",
     "train_tagger",
+    "tune_inference_params",
 ]
 
 _LAZY_IMPORTS = {
