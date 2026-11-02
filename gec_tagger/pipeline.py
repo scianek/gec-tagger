@@ -304,10 +304,16 @@ def train_tagger(
             valid_tagged, tokenizer, max_length=max_length, lazy=lazy
         )
 
-    # Vocabulary from the training half only.
+    # Rebuild on the checkpoint's tag space, or its missing tags get fresh head rows
+    inherited = None
+    if checkpoint is not None:
+        inherited = list(TaggerConfig.from_pretrained(str(checkpoint)).label2id)
     label_freq, _ = train_ds.label_frequencies()
     vocab = build_vocab_from_frequencies(
-        label_freq, min_freq=min_freq, max_labels=max_labels
+        label_freq,
+        min_freq=min_freq,
+        max_labels=max_labels,
+        extra_labels=inherited,
     )
     train_ds.encode_labels(vocab)
     if valid_ds is not None:

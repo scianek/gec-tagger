@@ -42,8 +42,9 @@ def build_vocab_from_frequencies(
 ) -> VocabConfig:
     """Build a vocabulary as <OOV>, $KEEP, tags by frequency, <PAD>.
 
-    Label ids are positional, so the order above is part of the checkpoint
-    format and must not change.
+    Ids are positional, so that order is part of the checkpoint format.
+    extra_labels are kept regardless, which is how a warm-started run inherits
+    the tag space of its checkpoint.
     """
     if not label_freq:
         raise ValueError(
