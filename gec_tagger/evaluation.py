@@ -37,9 +37,8 @@ __all__ = [
 
 METRICS = ("m2", "errant")
 
-#: Default sweep for tune_inference_params(): the values this project's
-#: checkpoints were tuned over, extended at the conservative end.
-DEFAULT_KEEP_CONFIDENCE_GRID = (0.0, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40)
+#: Default grid; F0.5 optima found at 0.4-0.6, so the sweep must reach past them
+DEFAULT_KEEP_CONFIDENCE_GRID = (0.0, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60)
 DEFAULT_MIN_ERROR_PROB_GRID = (0.0, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60)
 
 _BLOCK_SEPARATOR = re.compile(r"\n[ \t]*\n")
