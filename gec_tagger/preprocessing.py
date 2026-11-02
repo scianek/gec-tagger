@@ -25,9 +25,11 @@ def _serialize(src_tokens: list[str], labels: list[list[str]]) -> str:
     return _TOK_SEP.join(parts)
 
 
-def _verify(tagged_line: str, expected_target: str) -> bool:
-    """True if the target is reproducible from the tag the dataset keeps: the
-    first one at each position."""
+def verify_tags(tagged_line: str, expected_target: str) -> bool:
+    """True if the tags the dataset keeps reproduce the target, word for word.
+
+    The dataset keeps the first tag at each position, so a pair that needs two
+    edits on one token never verifies."""
     pairs = tagged_line.split(_TOK_SEP)
     tokens = [p.split(_LABEL_SEP)[0] for p in pairs]
     tags = [p.split(_LABEL_SEP)[1].split(_OPS_SEP)[0] for p in pairs]
@@ -38,8 +40,9 @@ def _verify(tagged_line: str, expected_target: str) -> bool:
     return reconstructed.split() == expected_target.split()
 
 
-def _align_sentence_pair(src: str, tgt: str) -> str | None:
-    """Tag one pair, or None if it contains a delimiter or fails verification."""
+def _align_sentence_pair(src: str, tgt: str, verify: bool = True) -> str | None:
+    """Tag one pair, or None if it contains a delimiter or, with verify set,
+    its tags cannot reproduce the target."""
     for delim in (_LABEL_SEP, _OPS_SEP):
         if delim in src or delim in tgt:
             return None
@@ -50,7 +53,7 @@ def _align_sentence_pair(src: str, tgt: str) -> str | None:
     labels = align_tokens(src_tokens, tgt_tokens)
     tagged = _serialize(src_tokens, labels)
 
-    if not _verify(tagged, tgt):
+    if verify and not verify_tags(tagged, tgt):
         return None
 
     return tagged
@@ -60,14 +63,18 @@ def preprocess_parallel_corpus(
     sources: list[str],
     targets: list[str],
     skip_equal: bool = False,
+    verify: bool = True,
 ) -> list[str | None]:
-    """Tag parallel sentences. None marks a rejected pair, and skip_equal also
-    rejects pairs where source and target already match."""
+    """Tag parallel sentences. None marks a rejected pair.
+
+    verify=False keeps pairs whose tags can't reproduce the target, which
+    validation needs so a sentence isn't dropped from the score.
+    """
     assert len(sources) == len(targets), "sources and targets must have the same length"
     results: list[str | None] = []
     for src, tgt in zip(sources, targets):
         if skip_equal and src.strip() == tgt.strip():
             results.append(None)
             continue
-        results.append(_align_sentence_pair(src.strip(), tgt.strip()))
+        results.append(_align_sentence_pair(src.strip(), tgt.strip(), verify=verify))
     return results
