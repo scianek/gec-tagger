@@ -148,3 +148,8 @@ def test_train_tagger_runs_a_second_stage_from_a_checkpoint(
     saved = json.loads((tmp_path / "stage2" / "config.json").read_text())
     # The encoder, not the stage-1 directory, is what a moved run still names.
     assert saved["model_id"] == tiny_model.config.model_id
+    # The stage-1 tag space survives a corpus that produces few of its tags,
+    # so the head keeps the rows the first stage trained instead of starting
+    # over from the handful this corpus has.
+    assert set(tiny_model.config.label2id) <= set(saved["label2id"])
+    assert set(result.vocab.label2id) >= set(tiny_model.config.label2id)
