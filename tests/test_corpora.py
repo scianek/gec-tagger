@@ -7,10 +7,13 @@ import pytest
 from gec_tagger import resolve_dataset_source, split_corpus, train_tagger
 from gec_tagger.corpora import resolve_dataset_source as resolver_from_module
 from gec_tagger.corpora import split_corpus as split_corpus_from_module
+from gec_tagger.pipeline import _write_tagged
 
 # Unchanged pairs are the ones downsampling removes.
 EDITED = [(f"He have {n} car .", f"He has {n} car .") for n in range(20)]
 UNCHANGED = [(f"She is here {n} .", f"She is here {n} .") for n in range(20)]
+# Two words inserted at one gap, which one tag per token cannot record.
+UNREPRESENTABLE = ("I would open it .", "I would like to open it .")
 
 
 def test_keep_ratio_one_keeps_every_pair():
@@ -364,6 +367,29 @@ def test_split_of_a_blend_keeps_the_fold_whatever_the_ratios(tmp_path):
             [clean, edited], valid_size=10, keep_ratio=ratio, seed=2
         )
         assert valid == fold
+
+
+def test_write_tagged_drops_pairs_the_tags_cannot_reproduce(tmp_path):
+    path = tmp_path / "train.tagged"
+
+    counts = _write_tagged([EDITED[0], UNREPRESENTABLE], path, skip_equal=False)
+
+    assert counts.kept == 1
+    assert counts.rejected == 1
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_write_tagged_keeps_them_for_validation(tmp_path):
+    path = tmp_path / "valid.tagged"
+
+    counts = _write_tagged(
+        [EDITED[0], UNREPRESENTABLE], path, skip_equal=False, verify=False
+    )
+
+    assert counts.kept == 2
+    assert counts.lossy == 1
+    assert counts.rejected == 0
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 2
 
 
 def test_train_tagger_takes_a_corpus_instead_of_pairs(tmp_path):

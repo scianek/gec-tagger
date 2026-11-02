@@ -20,7 +20,7 @@ from .corpora import DatasetSpec, resolve_dataset_source, split_corpus
 from .dataset import load_dataset
 from .modeling import Tagger
 from .predictor import Predictor
-from .preprocessing import preprocess_parallel_corpus
+from .preprocessing import preprocess_parallel_corpus, verify_tags
 from .progress import quiet
 from .training import Trainer, TrainingArguments
 from .vocab import VocabConfig, build_vocab_from_frequencies
@@ -61,17 +61,25 @@ def _build_tokenizer(base_model: str):
     return tokenizer
 
 
-def _emit_tagged(buffer: list, out: TextIO) -> int:
+def _emit_tagged(
+    buffer: list, out: TextIO, verify: bool = True
+) -> tuple[int, int, int]:
+    """Write the buffered pairs, returning (exact, lossy, rejected) counts."""
     tagged = preprocess_parallel_corpus(
-        [src for src, _ in buffer], [tgt for _, tgt in buffer]
+        [src for src, _ in buffer], [tgt for _, tgt in buffer], verify=verify
     )
-    kept = 0
-    for line in tagged:
-        if line is not None:
-            out.write(f"{line}\n")
-            kept += 1
+    exact = lossy = rejected = 0
+    for line, (_, tgt) in zip(tagged, buffer):
+        if line is None:
+            rejected += 1
+            continue
+        if verify or verify_tags(line, tgt):
+            exact += 1
+        else:
+            lossy += 1
+        out.write(f"{line}\n")
     buffer.clear()
-    return kept
+    return exact, lossy, rejected
 
 
 def _notice(message: str) -> None:
@@ -101,25 +109,73 @@ def _reusing_tagged(path: Path, resuming: bool) -> bool:
     return resuming and path.is_file() and path.stat().st_size > 0
 
 
+@dataclass(frozen=True)
+class _TaggedCounts:
+    total: int
+    kept: int
+    exact: int
+    lossy: int
+    rejected: int
+    skipped_equal: int
+
+
 def _write_tagged(
     pairs: Pairs,
     path: Path,
     skip_equal: bool,
     chunk_size: int = 20_000,
-) -> int:
+    verify: bool = True,
+) -> _TaggedCounts:
+    """Write one tagged line per pair.
+
+    verify=False keeps pairs whose tags can't reproduce the target, which
+    validation needs so a sentence is not dropped from the score.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    kept = 0
+    total = skipped_equal = exact = lossy = rejected = 0
     buffer: list = []
     with open(path, "w", encoding="utf-8") as out:
         for src, tgt in pairs:
             src, tgt = src.strip(), tgt.strip()
-            if not src or not tgt or (skip_equal and src == tgt):
+            total += 1
+            if not src or not tgt:
+                rejected += 1
+                continue
+            if skip_equal and src == tgt:
+                skipped_equal += 1
                 continue
             buffer.append((src, tgt))
             if len(buffer) >= chunk_size:
-                kept += _emit_tagged(buffer, out)
-        kept += _emit_tagged(buffer, out)
-    return kept
+                kept_chunk, lossy_chunk, rejected_chunk = _emit_tagged(
+                    buffer, out, verify
+                )
+                exact += kept_chunk
+                lossy += lossy_chunk
+                rejected += rejected_chunk
+        kept_chunk, lossy_chunk, rejected_chunk = _emit_tagged(buffer, out, verify)
+        exact += kept_chunk
+        lossy += lossy_chunk
+        rejected += rejected_chunk
+
+    kept = exact + lossy
+    notes = []
+    if skipped_equal:
+        notes.append(f"{skipped_equal:,} unchanged skipped")
+    if lossy:
+        notes.append(f"{lossy:,} with unrepresentable edits")
+    if rejected:
+        notes.append(f"{rejected:,} rejected")
+    suffix = f" ({', '.join(notes)})" if notes else ""
+    _notice(f"{path.name}: {kept:,} of {total:,} pairs{suffix}")
+
+    return _TaggedCounts(
+        total=total,
+        kept=kept,
+        exact=exact,
+        lossy=lossy,
+        rejected=rejected,
+        skipped_equal=skipped_equal,
+    )
 
 
 def _resolve_precision(precision: str, device: str) -> str:
@@ -190,49 +246,7 @@ def train_tagger(
     arguments forwarded to it. base_model may be a saved tagger directory, in
     which case the run warm-starts from it.
 
-    The training settings are either a ready TrainingArguments in args or
-    keyword arguments forwarded to it, so ``epochs=3`` and
-    ``save_strategy="steps"`` both work here. With valid pairs, checkpoints are
-    output_dir/checkpoint-<step> directories, and load_best_model_at_end
-    leaves the best-scoring model in output_dir.
-
-    data= reads one or more corpora and splits them itself: the head of a
-    seeded shuffle becomes validation, untouched (valid_size pairs, 0 for
-    none), and unchanged pairs are kept in the training half with probability
-    keep_ratio, or with the ratio its dataset mapping gives it. That way a
-    corpus with many already-correct sentences can be downsampled without
-    making the dev score unrealistic. The split follows the training seed.
-
-    base_model is a hub encoder id, or a saved tagger directory for a second
-    stage: that checkpoint brings its tokenizer and its weights, and the tag
-    head keeps the rows of the labels the new corpus still produces, so
-    stage 2 can be trained at a lower learning rate with cold_epochs=0.
-
-    The score is metric_for_best_model: "loss", "accuracy", "accuracy_d" or
-    "f05", the edit-level F0.5 GEC is judged by.
-
-    skip_equal drops unchanged pairs from the training half, which are what
-    teach $KEEP. Validation keeps them, so its score stays comparable.
-
-    lazy=True aligns the labels without holding the tokenized corpus in
-    memory, so each item is tokenized once more as it is read.
-
-    save_strategy and eval_strategy accept "no", "epoch" or "steps", and
-    save_total_limit caps the number kept. early_stopping_patience stops the
-    warm phase after that many evaluations without a new best. 0 disables
-    it.
-
-    verbose=True shows the library logs and warnings that training otherwise
-    hides, including the ones emitted while the tokenizer and model load.
-
-    resume_from_checkpoint="auto" (the default) continues from the latest
-    checkpoint-N in output_dir when there is one, and starts fresh when there
-    is not, so the same call works before and after the first run. True does
-    the same but raises when there is nothing to resume from. False starts
-    fresh, and a path resumes from that directory. Model, optimizer,
-    scheduler, scaler and counter state are restored, and a mid-epoch
-    checkpoint continues from the batch it stopped on. Tagged files from the
-    earlier run are reused.
+    See the README for the full set of options.
     """
     # Tokenizers' fork warnings corrupt the progress display.
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -282,10 +296,12 @@ def train_tagger(
     train_tagged = data_dir / "train.tagged"
     if _reusing_tagged(train_tagged, resuming):
         _notice(f"Reusing existing tagged training file: {train_tagged}")
-    elif _write_tagged(train, train_tagged, skip_equal) == 0:
-        raise ValueError(
-            "No training pairs survived alignment and round-trip verification."
-        )
+    else:
+        train_counts = _write_tagged(train, train_tagged, skip_equal)
+        if train_counts.kept == 0:
+            raise ValueError(
+                "No training pairs survived alignment and round-trip verification."
+            )
     train_ds = load_dataset(train_tagged, tokenizer, max_length=max_length, lazy=lazy)
 
     valid_ds = None
@@ -293,12 +309,14 @@ def train_tagger(
         valid_tagged = data_dir / "valid.tagged"
         if _reusing_tagged(valid_tagged, resuming):
             _notice(f"Reusing existing tagged validation file: {valid_tagged}")
-        # skip_equal is a training knob: dropping the clean sentences from a
-        # dev set would stop its score from measuring the real distribution.
-        elif _write_tagged(valid, valid_tagged, skip_equal=False) == 0:
-            raise ValueError(
-                "No validation pairs survived alignment and round-trip verification."
+        # Validation keeps clean sentences and unrepresentable pairs. Dropping
+        # either would stop its score from measuring the real distribution.
+        else:
+            valid_counts = _write_tagged(
+                valid, valid_tagged, skip_equal=False, verify=False
             )
+            if valid_counts.kept == 0:
+                raise ValueError("No validation pairs survived alignment.")
         valid_ds = load_dataset(
             valid_tagged, tokenizer, max_length=max_length, lazy=lazy
         )

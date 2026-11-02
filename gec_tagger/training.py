@@ -73,28 +73,9 @@ class TrainingArguments:
     "accuracy", "accuracy_d", or "f05", an exact-span edit F0.5 over the tag
     vocabulary (not the ERRANT or MaxMatch score a benchmark reports).
 
-    eval_strategy picks when validation runs, and metric_for_best_model names
-    the score "best" refers to: "loss", "accuracy", "accuracy_d" or "f05",
-    the edit-level F0.5 GEC is judged by. greater_is_better overrides the
-    direction inferred from the metric. load_best_model_at_end reloads the
-    best checkpoint's weights once training finishes and writes that model to
-    output_dir. Early stopping counts evaluations without a new best on the
-    same score.
-
-    overwrite_output_dir lets a fresh run reuse a directory that already
-    holds checkpoints, clearing them first. It only applies to fresh runs:
-    with resume_from_checkpoint="auto" or True, such a directory is resumed
-    instead, and an explicit False without overwrite raises.
-
-    resume_from_checkpoint="auto" (the default) continues from the latest
-    checkpoint-<step> when output_dir holds one, and starts fresh when it does
-    not, so the same call works before and after the first run. True is the
-    strict form: it also resumes, but raises when there is nothing to resume
-    from. None or False always start fresh, and a path resumes from that
-    checkpoint. train()'s argument overrides this field.
-
-    verbose=True shows library logs and warnings that training otherwise
-    hides behind the progress display.
+    resume_from_checkpoint="auto" continues from the latest checkpoint in
+    output_dir and starts fresh when there is none. True raises instead.
+    None or False always start fresh. train()'s argument overrides it.
     """
 
     output_dir: PathLike

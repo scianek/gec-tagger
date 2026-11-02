@@ -4,6 +4,11 @@ import pytest
 
 from gec_tagger.align import align_tokens
 from gec_tagger.editing import apply_tag_to_token, apply_tags_to_sequence
+from gec_tagger.preprocessing import (
+    _align_sentence_pair,
+    preprocess_parallel_corpus,
+    verify_tags,
+)
 from gec_tagger.verbforms import apply_verb_transform, inflect, verb_pair_tag
 
 START = "$START"
@@ -151,3 +156,28 @@ def test_agreement_leaves_tokens_the_tag_does_not_fit():
 )
 def test_round_trip_reproduces_the_target(source, target):
     assert retag(source, target) == target
+
+
+def test_two_insertions_at_one_slot_do_not_verify():
+    source, target = "I would open it .", "I would like to open it ."
+
+    assert _align_sentence_pair(source, target) is None
+    tagged = _align_sentence_pair(source, target, verify=False)
+    assert tagged is not None
+    assert verify_tags(tagged, target) is False
+
+
+def test_unverified_preprocessing_keeps_the_sentence():
+    source, target = "I would open it .", "I would like to open it ."
+
+    assert preprocess_parallel_corpus([source], [target]) == [None]
+
+    kept = preprocess_parallel_corpus([source], [target], verify=False)
+    assert len(kept) == 1 and kept[0] is not None
+    pairs = kept[0].split()
+    tokens = [pair.split("SEPL|||SEPR")[0] for pair in pairs]
+    tags = [pair.split("SEPL|||SEPR")[1].split("SEPL__SEPR")[0] for pair in pairs]
+    # The tag format records one of the two inserted words, not both.
+    assert " ".join(apply_tags_to_sequence(tokens, tags)[1:]) == (
+        "I would like open it ."
+    )
