@@ -101,12 +101,93 @@ def _tagger_checkpoint(base_model: str | Path) -> Path | None:
     return path if saved.get("model_type") == TaggerConfig.model_type else None
 
 
-def _reusing_tagged(path: Path, resuming: bool) -> bool:
-    """Whether a resumed run can reuse its existing tagged file.
+#: Where a tagged file's provenance is written, beside the file itself.
+_TAGGED_META_SUFFIX = ".meta.json"
+_TAGGED_META_VERSION = 1
 
-    The file holds the labels its vocabulary was built from.
+
+def _file_stamp(name: str) -> Any:
+    """A path's identity when it exists, else the value itself."""
+    try:
+        stat = Path(name).stat()
+    except (OSError, ValueError):
+        return name
+    return {"path": name, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def _fingerprintable(value: Any) -> Any:
+    """A stable description of a dataset spec. None when it can't be described."""
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    if isinstance(value, (str, Path)):
+        return _file_stamp(str(value))
+    if isinstance(value, dict):
+        described = {str(key): _fingerprintable(item) for key, item in value.items()}
+        return None if any(item is None for item in described.values()) else described
+    if isinstance(value, (list, tuple)):
+        items = [_fingerprintable(item) for item in value]
+        return None if any(item is None for item in items) else items
+    return None
+
+
+def _tagged_source(
+    spec: Any,
+    *,
+    seed: int,
+    keep_ratio: float | None = None,
+    skip_equal: bool | None = None,
+    valid_size: int | None = None,
+) -> dict[str, Any] | None:
+    """What a tagged file was written from, or None when that can't be told.
+
+    Only settings that change the pairs go in, so the knobs are optional: the
+    validation half ignores keep_ratio and skip_equal.
     """
-    return resuming and path.is_file() and path.stat().st_size > 0
+    described = _fingerprintable(spec)
+    if described is None:
+        return None
+
+    source: dict[str, Any] = {"spec": described, "seed": seed}
+    if keep_ratio is not None:
+        source["keep_ratio"] = keep_ratio
+    if skip_equal is not None:
+        source["skip_equal"] = skip_equal
+    if valid_size is not None:
+        source["valid_size"] = valid_size
+    return source
+
+
+def _tagged_meta_path(path: Path) -> Path:
+    return path.with_name(path.name + _TAGGED_META_SUFFIX)
+
+
+def _reusing_tagged(path: Path, resuming: bool, source: dict[str, Any] | None) -> bool:
+    """Whether a resumed run can reuse its tagged file."""
+    if not resuming or source is None:
+        return False
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    try:
+        meta = json.loads(_tagged_meta_path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(meta, dict)
+        and meta.get("version") == _TAGGED_META_VERSION
+        and meta.get("source") == source
+    )
+
+
+def _write_tagged_meta(path: Path, source: dict[str, Any] | None) -> None:
+    """Record what a tagged file was written from."""
+    meta_path = _tagged_meta_path(path)
+    if source is None:
+        meta_path.unlink(missing_ok=True)
+        return
+    meta_path.write_text(
+        json.dumps({"version": _TAGGED_META_VERSION, "source": source}, indent=2),
+        encoding="utf-8",
+    )
 
 
 @dataclass(frozen=True)
@@ -254,11 +335,23 @@ def train_tagger(
     if output_dir is None:
         raise TypeError("train_tagger() requires output_dir")
     split_seed = args.seed if args is not None else kwargs.get("seed", 42)
+    # What each tagged file is written from, described before the specs become
+    # generators, which cannot be fingerprinted afterwards.
+    train_source: dict[str, Any] | None = None
+    valid_source: dict[str, Any] | None = None
     if data is not None:
         if train is not None or valid is not None:
             raise TypeError(
                 "pass either data= (corpora to split) or train=/valid=, not both"
             )
+        train_source = _tagged_source(
+            data,
+            seed=split_seed,
+            keep_ratio=keep_ratio,
+            skip_equal=skip_equal,
+            valid_size=valid_size,
+        )
+        valid_source = _tagged_source(data, seed=split_seed, valid_size=valid_size)
         train, valid = split_corpus(
             data, valid_size=valid_size, keep_ratio=keep_ratio, seed=split_seed
         )
@@ -266,6 +359,11 @@ def train_tagger(
     elif train is None:
         raise TypeError("train_tagger() requires either train= or data=")
     else:
+        train_source = _tagged_source(
+            train, seed=split_seed, keep_ratio=keep_ratio, skip_equal=skip_equal
+        )
+        if valid is not None:
+            valid_source = _tagged_source(valid, seed=split_seed)
         # Paths and mappings are read here. Inline pairs pass through.
         train = resolve_dataset_source(
             train, default_keep_ratio=keep_ratio, seed=split_seed
@@ -294,20 +392,23 @@ def train_tagger(
     resuming = requested_resume is not None and requested_resume is not False
 
     train_tagged = data_dir / "train.tagged"
-    if _reusing_tagged(train_tagged, resuming):
+    if _reusing_tagged(train_tagged, resuming, train_source):
         _notice(f"Reusing existing tagged training file: {train_tagged}")
     else:
+        if resuming and train_tagged.is_file():
+            _notice(f"Rewriting {train_tagged.name}: its spec changed")
         train_counts = _write_tagged(train, train_tagged, skip_equal)
         if train_counts.kept == 0:
             raise ValueError(
                 "No training pairs survived alignment and round-trip verification."
             )
+        _write_tagged_meta(train_tagged, train_source)
     train_ds = load_dataset(train_tagged, tokenizer, max_length=max_length, lazy=lazy)
 
     valid_ds = None
     if valid is not None:
         valid_tagged = data_dir / "valid.tagged"
-        if _reusing_tagged(valid_tagged, resuming):
+        if _reusing_tagged(valid_tagged, resuming, valid_source):
             _notice(f"Reusing existing tagged validation file: {valid_tagged}")
         # Validation keeps clean sentences and unrepresentable pairs. Dropping
         # either would stop its score from measuring the real distribution.
@@ -317,6 +418,7 @@ def train_tagger(
             )
             if valid_counts.kept == 0:
                 raise ValueError("No validation pairs survived alignment.")
+            _write_tagged_meta(valid_tagged, valid_source)
         valid_ds = load_dataset(
             valid_tagged, tokenizer, max_length=max_length, lazy=lazy
         )
