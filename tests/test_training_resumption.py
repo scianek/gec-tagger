@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from gec_tagger.training import _resume_position
+from gec_tagger.training import _resume_position, _steps_per_epoch
 
 
 def test_mid_epoch_save_resumes_in_the_same_epoch():
@@ -13,11 +13,21 @@ def test_mid_epoch_save_resumes_in_the_same_epoch():
 
 
 def test_epoch_end_save_starts_the_next_epoch():
-    # 2 steps finish this epoch. The rounded-up 3 the scheduler uses would
-    # read this as mid-epoch and skip 6 batches into the next one.
+    # 2 steps finish the epoch; rounding up to 3 would skip into the next one
     assert _resume_position(
         n_batches=8, grad_accumulation=3, saved_epoch=0, saved_step=2
     ) == (1, 0)
+
+
+def test_steps_per_epoch_is_the_floor_the_loop_takes():
+    # 8 batches, accumulation 3: last two never step, so 2 steps not 3
+    assert _steps_per_epoch(8, 3) == 2
+    assert _steps_per_epoch(9, 3) == 3
+
+
+def test_steps_per_epoch_never_reaches_zero():
+    # A bar and one step beat dividing by zero on a tiny corpus
+    assert _steps_per_epoch(2, 4) == 1
 
 
 def test_epoch_boundaries_with_a_full_accumulation_group():
