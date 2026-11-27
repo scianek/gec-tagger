@@ -3,11 +3,9 @@
 The official M2 (MaxMatch) and ERRANT scorers live in the separate
 ``gec-scorer`` package.
 
-Sources in an M2 file are already whitespace-tokenized, and both scorers
-compare whitespace-split token sequences. Evaluation therefore always runs the
-predictor with ``pretokenized=True``: tokenizing the source a second time moves
-quotes and punctuation off the tokens the gold edits are indexed against, and
-almost no edit can match any more.
+M2 sources are already whitespace-tokenized, so evaluation always runs the
+predictor with ``pretokenized=True``: tokenizing them again moves punctuation
+off the tokens the gold edits are indexed against.
 """
 
 from __future__ import annotations
@@ -48,6 +46,13 @@ def _import_scorer():
     try:
         import gec_scorer
     except ImportError as error:
+        # gec_scorer's own missing dependency is a different problem from the extra
+        missing = getattr(error, "name", None)
+        if missing is not None and missing != "gec_scorer":
+            raise ImportError(
+                f"evaluation needs the {missing!r} package, which 'gec-scorer' "
+                f"imports: install it with pip install {missing}"
+            ) from error
         raise ImportError(
             "evaluation needs the 'gec-scorer' package: install it with "
             "pip install 'gec-tagger[eval]'"
@@ -144,6 +149,13 @@ class TuningResult:
     trials: tuple[TuningTrial, ...]
 
 
+def _reextract_gold(metric: str, requested: bool | None) -> bool:
+    """None asks for the metric's usual convention: re-extracted for ERRANT, and
+    the M2 annotation as given for MaxMatch, where the flag has no effect.
+    """
+    return metric == "errant" if requested is None else requested
+
+
 def _score(
     hypotheses: Sequence[str],
     m2_text: str,
@@ -151,9 +163,14 @@ def _score(
     beta: float,
     n_tokens: int,
     seconds: float,
+    reextract_gold: bool | None = None,
 ) -> EvaluationResult:
     counts = _import_scorer().count_edits(
-        list(hypotheses), m2_text, metric=metric, beta=beta
+        list(hypotheses),
+        m2_text,
+        metric=metric,
+        beta=beta,
+        reextract_gold=_reextract_gold(metric, reextract_gold),
     )
     return EvaluationResult(
         metric=metric,
@@ -175,6 +192,7 @@ def evaluate(
     beta: float = 0.5,
     limit: int | None = None,
     predictions_out: str | Path | None = None,
+    reextract_gold: bool | None = None,
 ) -> EvaluationResult:
     """Correct every source sentence of an M2 file and score the result.
 
@@ -196,7 +214,7 @@ def evaluate(
         _write_predictions(predictions_out, hypotheses)
 
     n_tokens = sum(len(sentence.split()) for sentence in sources)
-    return _score(hypotheses, text, metric, beta, n_tokens, seconds)
+    return _score(hypotheses, text, metric, beta, n_tokens, seconds, reextract_gold)
 
 
 def evaluate_checkpoint(
@@ -212,6 +230,7 @@ def evaluate_checkpoint(
     keep_confidence: float = 0.0,
     min_error_prob: float = 0.0,
     device: torch.device | None = None,
+    reextract_gold: bool | None = None,
 ) -> EvaluationResult:
     from .predictor import Predictor
 
@@ -230,6 +249,7 @@ def evaluate_checkpoint(
         beta=beta,
         limit=limit,
         predictions_out=predictions_out,
+        reextract_gold=reextract_gold,
     )
 
 
@@ -240,6 +260,7 @@ def score_hypotheses(
     metric: str = "m2",
     beta: float = 0.5,
     limit: int | None = None,
+    reextract_gold: bool | None = None,
 ) -> EvaluationResult:
     """Score sentences produced elsewhere, without loading a model.
 
@@ -252,7 +273,15 @@ def score_hypotheses(
     if limit is not None:
         text = _limit_blocks(text, limit)
         sentences = sentences[:limit]
-    return _score(sentences, text, metric, beta, n_tokens=0, seconds=0.0)
+    return _score(
+        sentences,
+        text,
+        metric,
+        beta,
+        n_tokens=0,
+        seconds=0.0,
+        reextract_gold=reextract_gold,
+    )
 
 
 def tune_inference_params(
@@ -266,6 +295,7 @@ def tune_inference_params(
     min_error_prob_grid: Sequence[float] = DEFAULT_MIN_ERROR_PROB_GRID,
     predictions_out: str | Path | None = None,
     on_trial: Callable[[TuningTrial], None] | None = None,
+    reextract_gold: bool | None = None,
 ) -> TuningResult:
     """Sweep keep_confidence and min_error_prob on an M2 file.
 
@@ -288,7 +318,14 @@ def tune_inference_params(
         for min_error_prob in min_error_prob_grid:
             predictor.keep_confidence = keep_confidence
             predictor.min_error_prob = min_error_prob
-            result = evaluate(predictor, m2, metric=metric, beta=beta, limit=limit)
+            result = evaluate(
+                predictor,
+                m2,
+                metric=metric,
+                beta=beta,
+                limit=limit,
+                reextract_gold=reextract_gold,
+            )
             trial = TuningTrial(
                 keep_confidence=keep_confidence,
                 min_error_prob=min_error_prob,
@@ -312,6 +349,7 @@ def tune_inference_params(
             beta=beta,
             limit=limit,
             predictions_out=predictions_out,
+            reextract_gold=reextract_gold,
         )
 
     return TuningResult(

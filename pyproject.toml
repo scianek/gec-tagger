@@ -38,6 +38,7 @@ gec-tagger = "gec_tagger.cli:main"
 
 [project.optional-dependencies]
 eval = [
+    "errant>=3.0.2",
     "gec-scorer @ git+https://github.com/scianek/gec-scorer",
 ]
 onnx = [
