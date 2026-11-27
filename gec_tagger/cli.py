@@ -122,6 +122,15 @@ def _parser() -> argparse.ArgumentParser:
         "--beta", type=float, default=0.5, help="recall weight of F-beta"
     )
     evaluate_parser.add_argument(
+        "--no-reextract-gold",
+        dest="reextract_gold",
+        action="store_false",
+        default=None,
+        help="score ERRANT against the M2 annotations as written, instead of "
+        "re-extracting gold edits from the corrected sentences (the default, "
+        "and the convention published BEA-2019 numbers use)",
+    )
+    evaluate_parser.add_argument(
         "--limit", type=int, default=None, help="score only the first N sentences"
     )
     evaluate_parser.add_argument("--batch-size", type=int, default=128)
@@ -322,6 +331,7 @@ def _eval(args: argparse.Namespace) -> int:
             beta=args.beta,
             limit=args.limit,
             predictions_out=args.output,
+            reextract_gold=args.reextract_gold,
         )
         print(_format_score(result))
         return 0
@@ -354,6 +364,7 @@ def _eval(args: argparse.Namespace) -> int:
         min_error_prob_grid=args.min_error_prob_grid or DEFAULT_MIN_ERROR_PROB_GRID,
         predictions_out=args.output,
         on_trial=report,
+        reextract_gold=args.reextract_gold,
     )
     print(
         f"\nbest: keep_confidence={tuned.keep_confidence:g} "

@@ -167,6 +167,9 @@ corrected sentences.
 `tune_inference_params` finds the threshold pair with the best score and sets it
 on the predictor.
 
+ERRANT gold is re-extracted from the corrected sentences by default, and
+`reextract_gold=False` scores the M2 annotations as written.
+
 ## Export
 
 Export a checkpoint to a self-contained ONNX directory:
