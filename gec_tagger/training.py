@@ -43,6 +43,11 @@ def _resolve_precision(precision: str, device: torch.device) -> str:
     return "bf16" if torch.cuda.is_bf16_supported() else "fp16"
 
 
+def _shuffle_seed(seed: int, epoch: int) -> int:
+    """Per-epoch shuffle seed, so a resumed epoch replays the same permutation."""
+    return (seed * 1_000_003 + epoch) % (2**63 - 1)
+
+
 def _steps_per_epoch(n_batches: int, grad_accumulation: int) -> int:
     """Optimizer steps per epoch. A trailing partial accumulation group is not one."""
     return max(n_batches // grad_accumulation, 1)
@@ -271,7 +276,9 @@ class Trainer:
                 step=int(trainer_state["global_step"]),
             )
 
-        train_loader = self._make_loader(self.train_dataset, shuffle=True)
+        train_loader = self._make_loader(
+            self.train_dataset, shuffle=True, generator=torch.Generator()
+        )
         eval_loader = None
         if self.eval_dataset is not None and args.eval_strategy != "no":
             eval_loader = self._make_loader(self.eval_dataset, shuffle=False)
@@ -356,6 +363,7 @@ class Trainer:
                 self.patience_counter = 0
 
             phase = "cold" if cold else "warm"
+            self._seed_shuffle(train_loader, epoch)
             train_log, train_seconds = self._run_epoch(
                 loader=train_loader,
                 optimizer=optimizer,
@@ -629,14 +637,28 @@ class Trainer:
             )
         return metrics
 
-    def _make_loader(self, dataset, shuffle: bool) -> DataLoader:
+    def _make_loader(
+        self,
+        dataset,
+        shuffle: bool,
+        generator: torch.Generator | None = None,
+    ) -> DataLoader:
         return DataLoader(
             dataset,
             batch_size=self.args.batch_size,
             shuffle=shuffle,
             num_workers=self.args.num_workers,
             pin_memory=self.device.type == "cuda",
+            generator=generator,
         )
+
+    def _seed_shuffle(self, loader: DataLoader, epoch: int) -> None:
+        """Give the training loader this epoch's permutation again.
+
+        Seeding per epoch keeps a resumed epoch identical to the one it left.
+        """
+        if loader.generator is not None:
+            loader.generator.manual_seed(_shuffle_seed(self.args.seed, epoch))
 
     def _run_epoch(
         self,
