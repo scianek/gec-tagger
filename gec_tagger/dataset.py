@@ -90,6 +90,14 @@ class TaggerDataset(Dataset):
         }
 
     def encode_labels(self, vocab: VocabConfig) -> None:
+        if self._encoded:
+            # A second mapping stays in range and would train on scrambled
+            # labels, so refuse instead of letting a caller discover it later.
+            raise RuntimeError(
+                "encode_labels() has already mapped this dataset's labels; "
+                "load the dataset again instead of encoding it twice"
+            )
+
         oov_id = vocab.label2id["<OOV>"]
         mapping = torch.tensor(
             [vocab.label2id.get(tag, oov_id) for tag in self.tag_table],
