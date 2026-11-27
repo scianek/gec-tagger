@@ -173,6 +173,23 @@ def _reextract_gold(metric: str, requested: bool | None) -> bool:
     return metric == "errant" if requested is None else requested
 
 
+def _read_sources(m2: str | Path, limit: int | None) -> tuple[str, list[str]]:
+    """The M2 text and its source sentences, after any limit.
+
+    Read once per evaluation, not once per trial.
+    """
+    text = _read_m2_text(m2)
+    if limit is not None:
+        text = _limit_blocks(text, limit)
+    return text, _import_scorer().parse_m2(text)[0]
+
+
+def _correct(predictor: Predictor, sources: Sequence[str]) -> tuple[list[str], float]:
+    started = time.perf_counter()
+    results = predictor.correct(list(sources), pretokenized=True)
+    return [result.corrected for result in results], time.perf_counter() - started
+
+
 def _score(
     hypotheses: Sequence[str],
     m2_text: str,
@@ -217,16 +234,9 @@ def evaluate(
     blocks. predictions_out writes the corrected sentences for inspection.
     """
     _check_metric(metric)
-    text = _read_m2_text(m2)
-    if limit is not None:
-        text = _limit_blocks(text, limit)
-    sources = _import_scorer().parse_m2(text)[0]
+    text, sources = _read_sources(m2, limit)
+    hypotheses, seconds = _correct(predictor, sources)
 
-    started = time.perf_counter()
-    results = predictor.correct(sources, pretokenized=True)
-    seconds = time.perf_counter() - started
-
-    hypotheses = [result.corrected for result in results]
     if predictions_out is not None:
         _write_predictions(predictions_out, hypotheses)
 
@@ -317,32 +327,28 @@ def tune_inference_params(
 ) -> TuningResult:
     """Sweep keep_confidence and min_error_prob on an M2 file.
 
-    Every pair of the grids is scored, and the best F-beta wins. Ties keep the
-    first pair that reached the score, which is the least conservative one.
-    The predictor is left at the winning settings, so its corrections can be
-    inspected right after. predictions_out is written once, from the winner.
-
-    on_trial is called after each evaluation, with its pair and result, for
-    progress reporting.
+    The best F-beta pair wins. Ties keep the first one reached, which is the
+    least conservative. The predictor is left at the winning settings, and
+    predictions_out holds the winning trial's corrections.
     """
     _check_metric(metric)
     if not keep_confidence_grid or not min_error_prob_grid:
         raise ValueError("both parameter grids must hold at least one value")
 
+    text, sources = _read_sources(m2, limit)
+    n_tokens = sum(len(sentence.split()) for sentence in sources)
+
     trials: list[TuningTrial] = []
     best: TuningTrial | None = None
+    best_hypotheses: list[str] = []
 
     for keep_confidence in keep_confidence_grid:
         for min_error_prob in min_error_prob_grid:
             predictor.keep_confidence = keep_confidence
             predictor.min_error_prob = min_error_prob
-            result = evaluate(
-                predictor,
-                m2,
-                metric=metric,
-                beta=beta,
-                limit=limit,
-                reextract_gold=reextract_gold,
+            hypotheses, seconds = _correct(predictor, sources)
+            result = _score(
+                hypotheses, text, metric, beta, n_tokens, seconds, reextract_gold
             )
             trial = TuningTrial(
                 keep_confidence=keep_confidence,
@@ -354,21 +360,16 @@ def tune_inference_params(
                 on_trial(trial)
             if best is None or result.f_beta > best.result.f_beta:
                 best = trial
+                best_hypotheses = hypotheses
 
     assert best is not None  # the grids are non-empty, so a trial always runs
 
     predictor.keep_confidence = best.keep_confidence
     predictor.min_error_prob = best.min_error_prob
     if predictions_out is not None:
-        evaluate(
-            predictor,
-            m2,
-            metric=metric,
-            beta=beta,
-            limit=limit,
-            predictions_out=predictions_out,
-            reextract_gold=reextract_gold,
-        )
+        # The winning trial's own corrections, not a second pass that repeats
+        # the whole dev set to produce the same file.
+        _write_predictions(predictions_out, best_hypotheses)
 
     return TuningResult(
         metric=metric,

@@ -192,6 +192,43 @@ def test_tuning_writes_predictions_from_the_winner(scored, tmp_path):
     assert output.read_text(encoding="utf-8").splitlines() == list(GOLD.values())
 
 
+def test_tuning_scores_each_trial_exactly_once(scored, tmp_path):
+    # Writing the winning predictions used to cost a second full pass over the
+    # dev set, which on a real file is the slowest part of a sweep.
+    predictor = ThresholdPredictor()
+    output = tmp_path / "hypotheses.txt"
+
+    tuned = evaluation.tune_inference_params(
+        predictor,
+        M2_TEXT,
+        keep_confidence_grid=(0.0, 0.2),
+        min_error_prob_grid=(0.0, 0.4),
+        predictions_out=output,
+    )
+
+    assert len(predictor.calls) == len(tuned.trials) == 4
+
+
+def test_tuning_reads_the_m2_file_once(scored, monkeypatch):
+    reads = []
+    original = evaluation._read_m2_text
+
+    def counting_read(m2):
+        reads.append(m2)
+        return original(m2)
+
+    monkeypatch.setattr(evaluation, "_read_m2_text", counting_read)
+
+    evaluation.tune_inference_params(
+        ThresholdPredictor(),
+        M2_TEXT,
+        keep_confidence_grid=(0.0, 0.2),
+        min_error_prob_grid=(0.0, 0.4),
+    )
+
+    assert len(reads) == 1
+
+
 def test_tuning_rejects_empty_grids():
     with pytest.raises(ValueError, match="grid"):
         evaluation.tune_inference_params(
