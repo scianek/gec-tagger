@@ -92,3 +92,14 @@ def test_encoded_labels_and_gold_tags(corpus, tokenizer):
     assert len(positions) == len(tokens)
     # The leading specials are padding. The first word slot carries $KEEP
     assert item["labels"][positions[0]].item() == vocab.label2id["$KEEP"]
+
+
+def test_labels_cannot_be_encoded_twice(corpus, tokenizer):
+    dataset = load_dataset(corpus, tokenizer, max_length=16)
+    frequencies, _ = dataset.label_frequencies()
+    vocab = build_vocab_from_frequencies(frequencies, max_labels=100)
+    dataset.encode_labels(vocab)
+
+    # A second pass would remap vocab ids in range and silently scramble labels
+    with pytest.raises(RuntimeError, match="already mapped"):
+        dataset.encode_labels(vocab)
