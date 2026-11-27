@@ -688,10 +688,14 @@ class Trainer:
                 k: v.to(self.device, non_blocking=self.device.type == "cuda")
                 for k, v in batch.items()
             }
-            with torch.autocast(
-                device_type=self.device.type,
-                dtype=autocast_dtype,
-                enabled=autocast_dtype is not None,
+            grad_context = torch.enable_grad() if training else torch.inference_mode()
+            with (
+                grad_context,
+                torch.autocast(
+                    device_type=self.device.type,
+                    dtype=autocast_dtype,
+                    enabled=autocast_dtype is not None,
+                ),
             ):
                 outputs = self.model(**batch)
                 loss = outputs.loss
