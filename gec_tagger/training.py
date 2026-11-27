@@ -43,18 +43,19 @@ def _resolve_precision(precision: str, device: torch.device) -> str:
     return "bf16" if torch.cuda.is_bf16_supported() else "fp16"
 
 
+def _steps_per_epoch(n_batches: int, grad_accumulation: int) -> int:
+    """Optimizer steps per epoch. A trailing partial accumulation group is not one."""
+    return max(n_batches // grad_accumulation, 1)
+
+
 def _resume_position(
     n_batches: int,
     grad_accumulation: int,
     saved_epoch: int,
     saved_step: int,
 ) -> tuple[int, int]:
-    """Epoch to start from and the batches of it to skip, from a checkpoint.
-
-    An epoch takes len(loader) // grad_accumulation steps. The scheduler
-    and progress bar use the rounded-up count instead.
-    """
-    epoch_steps = max(n_batches // grad_accumulation, 1)
+    """Epoch to start from and how many of its batches to skip."""
+    epoch_steps = _steps_per_epoch(n_batches, grad_accumulation)
     steps_in_epoch = saved_step % epoch_steps
     if steps_in_epoch == 0 and saved_step > 0:
         return saved_epoch + 1, 0  # saved at the end of its epoch
@@ -281,7 +282,7 @@ class Trainer:
         optimizer = self._build_optimizer()
 
         n_warm_epochs = args.n_epochs - args.n_cold_epochs
-        steps_per_epoch = math.ceil(len(train_loader) / args.grad_accumulation)
+        steps_per_epoch = _steps_per_epoch(len(train_loader), args.grad_accumulation)
         total_warm_steps = steps_per_epoch * n_warm_epochs
         lr_scheduler = None
         if total_warm_steps > 0:
