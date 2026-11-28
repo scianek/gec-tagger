@@ -297,7 +297,7 @@ wheels = [
 [[package]]
 name = "gec-scorer"
 version = "0.1.0"
-source = { git = "https://github.com/scianek/gec-scorer#93a691326c7b6f7e717eabc48877c949886b25aa" }
+source = { git = "https://github.com/scianek/gec-scorer#01872fddadbf843c3b39a22b1b396934f3b01945" }
 dependencies = [
     { name = "en-core-web-sm" },
     { name = "errant" },

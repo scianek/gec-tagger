@@ -10,6 +10,7 @@ off the tokens the gold edits are indexed against.
 
 from __future__ import annotations
 
+import locale
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -42,7 +43,42 @@ DEFAULT_MIN_ERROR_PROB_GRID = (0.0, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60)
 _BLOCK_SEPARATOR = re.compile(r"\n[ \t]*\n")
 
 
+def _is_utf8(encoding: str) -> bool:
+    return encoding.lower().replace("-", "") == "utf8"
+
+
+def _prefer_utf8_decoding() -> None:
+    """Under LC_ALL=C, unencoded files are decoded as ASCII unless the ctype
+    locale moves to UTF-8.
+    """
+    if _is_utf8(locale.getpreferredencoding(False)):
+        return
+    for name in ("C.UTF-8", "C.utf8", "en_US.UTF-8"):
+        try:
+            locale.setlocale(locale.LC_CTYPE, name)
+        except locale.Error:
+            continue
+        return
+
+
+def _import_errant_resources() -> None:
+    """Load ERRANT's Hunspell word list and POS map as UTF-8.
+
+    ERRANT reads both with a bare ``open``, so an ASCII locale aborts on the
+    first non-ASCII entry. They are read once, at import of
+    ``errant.en.classifier``; gec-scorer applies the UTF-8 default.
+    """
+    try:
+        from gec_scorer import load_errant_classifier
+
+        load_errant_classifier()
+    except ImportError:
+        return  # no eval extra installed: _import_scorer() explains that
+
+
 def _import_scorer():
+    _prefer_utf8_decoding()
+    _import_errant_resources()
     try:
         import gec_scorer
     except ImportError as error:
