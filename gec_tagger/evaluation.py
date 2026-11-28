@@ -11,6 +11,9 @@ off the tokens the gold edits are indexed against.
 
 from __future__ import annotations
 
+import builtins
+import contextlib
+import locale
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -46,7 +49,60 @@ DEFAULT_MIN_ERROR_PROB_GRID = (0.0, 0.35, 0.40, 0.45, 0.50, 0.55)
 _BLOCK_SEPARATOR = re.compile(r"\n[ \t]*\n")
 
 
+def _is_utf8(encoding: str) -> bool:
+    return encoding.lower().replace("-", "") == "utf8"
+
+
+def _prefer_utf8_decoding() -> None:
+    """Move the process's ctype locale to UTF-8 when it is not already.
+
+    Under LC_ALL=C, unencoded files are otherwise decoded as ASCII.
+    """
+    if _is_utf8(locale.getpreferredencoding(False)):
+        return
+    for name in ("C.UTF-8", "C.utf8", "en_US.UTF-8"):
+        try:
+            locale.setlocale(locale.LC_CTYPE, name)
+        except locale.Error:
+            continue
+        return
+
+
+@contextlib.contextmanager
+def _utf8_open_default():
+    """Open text files as UTF-8 for one block, whatever the locale says."""
+
+    opener = builtins.open
+
+    def open_utf8(file, mode="r", *args, encoding=None, **kwargs):
+        if encoding is None and "b" not in mode and len(args) < 3:
+            encoding = "utf-8"
+        return opener(file, mode, *args, encoding=encoding, **kwargs)
+
+    builtins.open = open_utf8
+    try:
+        yield
+    finally:
+        builtins.open = opener
+
+
+def _import_errant_resources() -> None:
+    """Load ERRANT's Hunspell word list and POS map as UTF-8.
+
+    ERRANT reads both with a bare ``open``, so an ASCII locale aborts on the
+    first non-ASCII entry. They are read once, at import of
+    ``errant.en.classifier``, which is why this has to happen here.
+    """
+    try:
+        with _utf8_open_default():
+            import errant.en.classifier  # noqa: F401
+    except ImportError:
+        return  # no eval extra installed: _import_scorer() explains that
+
+
 def _import_scorer():
+    _prefer_utf8_decoding()
+    _import_errant_resources()
     try:
         import gec_scorer
     except ImportError as error:

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -68,6 +71,55 @@ def test_a_missing_scorer_says_how_to_install_it(monkeypatch):
 
     with pytest.raises(ImportError, match=r"gec-tagger\[eval\]"):
         evaluation.evaluate(StubPredictor(), M2_TEXT)
+
+
+def _run_with_c_locale(code):
+    """Run code in a fresh process whose filesystem decoding is ASCII."""
+    env = {
+        **os.environ,
+        "LC_ALL": "C",
+        "LANG": "C",
+        "PYTHONUTF8": "0",
+        "PYTHONCOERCECLOCALE": "0",
+        "PYTHONIOENCODING": "utf-8",
+    }
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_errant_loads_under_a_c_locale(scored):
+    # ERRANT reads its word lists with a bare open(), as ASCII under
+    # LC_ALL=C, which used to abort eval with a UnicodeDecodeError. Importing
+    # the classifier in a subprocess is what reads them.
+    completed = _run_with_c_locale(
+        "import gec_tagger.evaluation as e; e._import_scorer(); "
+        "import errant.en.classifier"
+    )
+
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_errant_loads_without_a_utf8_locale_to_switch_to(scored):
+    # An image can be ASCII-only with no UTF-8 locale installed, which leaves
+    # nothing for the locale switch to select. The word lists still have to
+    # decode, so their import must not depend on the locale at all.
+    completed = _run_with_c_locale(
+        "import locale\n"
+        "def no_utf8(*args, **kwargs):\n"
+        "    raise locale.Error('no UTF-8 locale installed')\n"
+        "locale.setlocale = no_utf8\n"
+        "import gec_tagger.evaluation as e\n"
+        "e._import_scorer()\n"
+        "import errant.en.classifier\n"
+    )
+
+    assert completed.returncode == 0, completed.stderr
 
 
 def test_the_predictor_runs_pretokenized(scored, tmp_path):
