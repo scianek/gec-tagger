@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any
 
 import torch
 from transformers import AutoTokenizer
@@ -19,6 +20,7 @@ from .config import TaggerConfig
 from .corpora import DatasetSpec, resolve_dataset_source, split_corpus
 from .dataset import load_dataset
 from .modeling import Tagger
+from .parallel import map_chunks
 from .predictor import Predictor
 from .preprocessing import preprocess_parallel_corpus, verify_tags
 from .progress import quiet
@@ -61,25 +63,34 @@ def _build_tokenizer(base_model: str):
     return tokenizer
 
 
-def _emit_tagged(
-    buffer: list, out: TextIO, verify: bool = True
-) -> tuple[int, int, int]:
-    """Write the buffered pairs, returning (exact, lossy, rejected) counts."""
-    tagged = preprocess_parallel_corpus(
-        [src for src, _ in buffer], [tgt for _, tgt in buffer], verify=verify
-    )
-    exact = lossy = rejected = 0
-    for line, (_, tgt) in zip(tagged, buffer):
-        if line is None:
-            rejected += 1
-            continue
-        if verify or verify_tags(line, tgt):
-            exact += 1
+def _tag_chunk(
+    pairs: list[tuple[str, str]], verify: bool, skip_equal: bool
+) -> tuple[int, int, int, list[tuple[str, bool]]]:
+    """Tag one chunk, returning its pair count, how many pairs were empty or
+    skipped, and (line, reproduces target) for each line that survived.
+
+    The counts travel with the chunk so the writer is the only owner of the
+    running totals, which keeps the counters off the pool's thread.
+    """
+    usable: list[tuple[str, str]] = []
+    empty = skipped_equal = 0
+    for src, tgt in pairs:
+        if not src or not tgt:
+            empty += 1
+        elif skip_equal and src == tgt:
+            skipped_equal += 1
         else:
-            lossy += 1
-        out.write(f"{line}\n")
-    buffer.clear()
-    return exact, lossy, rejected
+            usable.append((src, tgt))
+
+    tagged = preprocess_parallel_corpus(
+        [src for src, _ in usable], [tgt for _, tgt in usable], verify=verify
+    )
+    lines = [
+        (line, verify or verify_tags(line, tgt))
+        for line, (_, tgt) in zip(tagged, usable)
+        if line is not None
+    ]
+    return len(pairs), empty, skipped_equal, lines
 
 
 def _notice(message: str) -> None:
@@ -214,29 +225,31 @@ def _write_tagged(
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     total = skipped_equal = exact = lossy = rejected = 0
-    buffer: list = []
-    with open(path, "w", encoding="utf-8") as out:
+
+    def chunks() -> Iterator[list[tuple[str, str]]]:
+        buffer: list[tuple[str, str]] = []
         for src, tgt in pairs:
-            src, tgt = src.strip(), tgt.strip()
-            total += 1
-            if not src or not tgt:
-                rejected += 1
-                continue
-            if skip_equal and src == tgt:
-                skipped_equal += 1
-                continue
-            buffer.append((src, tgt))
+            buffer.append((src.strip(), tgt.strip()))
             if len(buffer) >= chunk_size:
-                kept_chunk, lossy_chunk, rejected_chunk = _emit_tagged(
-                    buffer, out, verify
-                )
-                exact += kept_chunk
-                lossy += lossy_chunk
-                rejected += rejected_chunk
-        kept_chunk, lossy_chunk, rejected_chunk = _emit_tagged(buffer, out, verify)
-        exact += kept_chunk
-        lossy += lossy_chunk
-        rejected += rejected_chunk
+                yield buffer
+                buffer = []
+        if buffer:
+            yield buffer
+
+    with open(path, "w", encoding="utf-8") as out:
+        for n_pairs, _, equal, lines in map_chunks(
+            partial(_tag_chunk, verify=verify, skip_equal=skip_equal), chunks()
+        ):
+            total += n_pairs
+            skipped_equal += equal
+            # Empty pairs and pairs the alignment drops both end up rejected.
+            rejected += n_pairs - equal - len(lines)
+            for line, verifies in lines:
+                if verifies:
+                    exact += 1
+                else:
+                    lossy += 1
+                out.write(f"{line}\n")
 
     kept = exact + lossy
     notes = []

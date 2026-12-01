@@ -4,15 +4,21 @@ import os
 import pickle
 import tempfile
 from collections import Counter
+from collections.abc import Iterable
+from functools import partial
+from itertools import pairwise
+from multiprocessing import get_all_start_methods, get_context
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
+import numpy as np
 import torch
 from rich.console import Console
 from rich.progress import track
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizerBase
 
+from .parallel import map_chunks
 from .vocab import VocabConfig
 
 #: Written next to "<corpus>.tagged" once the subword alignment is built, so a
@@ -155,6 +161,183 @@ class TaggerDataset(Dataset):
         return frequencies, d_frequencies
 
 
+_AlignedBatch = tuple[
+    list[str],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray | None,
+    np.ndarray | None,
+]
+
+
+def _align_batch(
+    chunk: tuple[list[list[str]], list[list[str]]],
+    *,
+    tokenizer: PreTrainedTokenizerBase,
+    max_length: int,
+    lazy: bool,
+    tags: tuple[str, str, str, str],
+) -> _AlignedBatch:
+    """Label one batch, numbering its tags locally.
+
+    The reserved tags are registered first so the merged table keeps a stable
+    order across runs and cache files.
+    """
+    srcs, word_labels = chunk
+    keep_tag, correct_tag, incorrect_tag, pad_tag = tags
+
+    tag_table: list[str] = []
+    tag_ids: dict[str, int] = {}
+
+    def tag_id(tag: str) -> int:
+        if tag not in tag_ids:
+            tag_ids[tag] = len(tag_table)
+            tag_table.append(tag)
+        return tag_ids[tag]
+
+    pad_id = tag_id(pad_tag)
+    tag_id(keep_tag)
+    tag_id(correct_tag)
+    tag_id(incorrect_tag)
+
+    encoded = tokenizer(
+        srcs,
+        max_length=max_length,
+        return_tensors="np",
+        padding="max_length",
+        truncation=True,
+        is_split_into_words=True,
+    )
+
+    labels = np.full((len(word_labels), max_length), pad_id, dtype=np.int32)
+    d_labels = np.full((len(word_labels), max_length), _PAD_CODE, dtype=np.uint8)
+    word_masks = np.zeros((len(word_labels), max_length), dtype=np.uint8)
+
+    for i, wlabels in enumerate(word_labels):
+        previous_word_idx = None
+        seen_word = False
+
+        for position, word_idx in enumerate(encoded.word_ids(i)):
+            if word_idx is None:
+                # The trailing [SEP] and every padding slot follow the words,
+                # so there is nothing left to write.
+                if seen_word:
+                    break
+                continue
+            seen_word = True
+            if word_idx != previous_word_idx:
+                tag = wlabels[word_idx]
+                labels[i, position] = tag_id(tag)
+                d_labels[i, position] = (
+                    _CORRECT_CODE if tag == keep_tag else _INCORRECT_CODE
+                )
+                word_masks[i, position] = 1
+            previous_word_idx = word_idx
+
+    if lazy:
+        return tag_table, labels, d_labels, word_masks, None, None
+    return (
+        tag_table,
+        labels,
+        d_labels,
+        word_masks,
+        cast(np.ndarray, encoded["input_ids"]),
+        cast(np.ndarray, encoded["attention_mask"]),
+    )
+
+
+#: The corpus the alignment pool forks with, so nothing larger than a slice
+#: bound has to go through a pipe.
+_ALIGN_STATE: dict[str, Any] = {}
+
+
+def _align_range(bounds: tuple[int, int]) -> _AlignedBatch:
+    """Label one slice of the corpus this process was forked with."""
+    start, stop = bounds
+    return _align_batch(
+        (_ALIGN_STATE["srcs"][start:stop], _ALIGN_STATE["word_labels"][start:stop]),
+        tokenizer=_ALIGN_STATE["tokenizer"],
+        max_length=_ALIGN_STATE["max_length"],
+        lazy=_ALIGN_STATE["lazy"],
+        tags=_ALIGN_STATE["tags"],
+    )
+
+
+def _merge_aligned(
+    batches: Iterable[_AlignedBatch],
+    n_items: int,
+    max_length: int,
+    lazy: bool,
+    n_batches: int,
+) -> tuple[
+    list[str],
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Copy batch-local alignments into corpus-wide tensors."""
+    labels = torch.zeros((n_items, max_length), dtype=torch.int32)
+    d_labels = torch.zeros((n_items, max_length), dtype=torch.uint8)
+    word_masks = torch.zeros((n_items, max_length), dtype=torch.uint8)
+
+    console = Console(highlight=False)
+    tag_table: list[str] = []
+    tag_ids: dict[str, int] = {}
+    input_ids_batches: list[np.ndarray] = []
+    attention_mask_batches: list[np.ndarray] = []
+    batch_start = 0
+
+    for aligned in track(
+        batches,
+        total=n_batches,
+        description="aligning subwords",
+        console=console,
+        transient=True,
+        disable=not console.is_terminal,
+    ):
+        local_table, local_labels, local_d_labels, local_masks, local_ids, local_attn = (
+            aligned
+        )
+
+        # Each batch numbers its own tags. Merging in input order gives the
+        # corpus-wide table without depending on which worker finishes first.
+        remap = np.empty(len(local_table), dtype=np.int32)
+        for local_id, tag in enumerate(local_table):
+            global_id = tag_ids.get(tag)
+            if global_id is None:
+                global_id = len(tag_table)
+                tag_ids[tag] = global_id
+                tag_table.append(tag)
+            remap[local_id] = global_id
+
+        batch_end = batch_start + len(local_labels)
+        labels[batch_start:batch_end] = torch.from_numpy(remap[local_labels])
+        d_labels[batch_start:batch_end] = torch.from_numpy(local_d_labels)
+        word_masks[batch_start:batch_end] = torch.from_numpy(local_masks)
+        batch_start = batch_end
+
+        if local_ids is not None and local_attn is not None:
+            input_ids_batches.append(local_ids)
+            attention_mask_batches.append(local_attn)
+
+    if lazy:
+        return tag_table, labels, d_labels, word_masks, None, None
+
+    if input_ids_batches:
+        input_ids = torch.from_numpy(np.concatenate(input_ids_batches, axis=0))
+        attention_mask = torch.from_numpy(
+            np.concatenate(attention_mask_batches, axis=0)
+        )
+    else:
+        input_ids = torch.empty((0, max_length), dtype=torch.long)
+        attention_mask = torch.empty((0, max_length), dtype=torch.long)
+
+    return tag_table, labels, d_labels, word_masks, input_ids, attention_mask
+
+
 def align_labels_to_subwords(
     srcs: list[list[str]],
     word_labels: list[list[str]],
@@ -182,106 +365,82 @@ def align_labels_to_subwords(
     the vocabulary. lazy=True drops the token ids to keep big corpora out of
     memory and tokenizes each item as it is read.
     """
-    tag_table: list[str] = []
-    tag_ids: dict[str, int] = {}
-
-    def tag_id(tag: str) -> int:
-        if tag not in tag_ids:
-            tag_ids[tag] = len(tag_table)
-            tag_table.append(tag)
-        return tag_ids[tag]
-
-    pad_id = tag_id(pad_tag)
-    # Registered up front so the table starts with the reserved tags in a
-    # stable order, which keeps cache files comparable across runs.
-    tag_id(keep_tag)
-    tag_id(correct_tag)
-    tag_id(incorrect_tag)
-
     n_items = len(srcs)
-    labels = torch.full((n_items, max_length), pad_id, dtype=torch.int32)
-    d_labels = torch.full((n_items, max_length), _PAD_CODE, dtype=torch.uint8)
-    word_masks = torch.zeros((n_items, max_length), dtype=torch.uint8)
-    input_ids_batches: list[torch.Tensor] = []
-    attention_mask_batches: list[torch.Tensor] = []
+    ranges = [
+        (start, min(start + batch_size, n_items))
+        for start in range(0, n_items, batch_size)
+    ]
+    tags = (keep_tag, correct_tag, incorrect_tag, pad_tag)
 
-    console = Console(highlight=False)
-    for batch_start in track(
-        range(0, len(srcs), batch_size),
-        description="aligning subwords",
-        console=console,
-        transient=True,
-        disable=not console.is_terminal,
-    ):
-        batch_srcs = srcs[batch_start : batch_start + batch_size]
-        batch_wlabels = word_labels[batch_start : batch_start + batch_size]
-
-        encoded = tokenizer(
-            batch_srcs,
+    # Forking lets the workers read their slice from inherited memory. Sending
+    # the word lists through a pipe costs more than the labelling itself.
+    if len(ranges) > 1 and "fork" in get_all_start_methods():
+        _ALIGN_STATE.update(
+            srcs=srcs,
+            word_labels=word_labels,
+            tokenizer=tokenizer,
             max_length=max_length,
-            return_tensors="pt",
-            padding="max_length",
-            truncation=True,
-            is_split_into_words=True,
+            lazy=lazy,
+            tags=tags,
         )
+        pool = get_context("fork").Pool(min(len(ranges), os.cpu_count() or 1))
+        try:
+            aligned = pool.imap(_align_range, ranges, chunksize=1)
+            return _merge_aligned(aligned, n_items, max_length, lazy, len(ranges))
+        finally:
+            pool.close()
+            pool.join()
+            _ALIGN_STATE.clear()
 
-        batch_labels: list[list[int]] = []
-        batch_d_labels: list[list[int]] = []
-        batch_masks: list[list[int]] = []
-        for i, wlabels in enumerate(batch_wlabels):
-            row = [pad_id] * max_length
-            d_row = [_PAD_CODE] * max_length
-            mask_row = [0] * max_length
-            previous_word_idx = None
-            seen_word = False
+    chunks = [(srcs[start:stop], word_labels[start:stop]) for start, stop in ranges]
+    align_batch = partial(
+        _align_batch,
+        tokenizer=tokenizer,
+        max_length=max_length,
+        lazy=lazy,
+        tags=tags,
+    )
+    return _merge_aligned(
+        map_chunks(align_batch, chunks), n_items, max_length, lazy, len(chunks)
+    )
 
-            for position, word_idx in enumerate(encoded.word_ids(i)):
-                if word_idx is None:
-                    # The trailing [SEP] and every padding slot follow the
-                    # words, so there is nothing left to write.
-                    if seen_word:
-                        break
-                    continue
-                seen_word = True
-                if word_idx != previous_word_idx:
-                    tag = wlabels[word_idx]
-                    row[position] = tag_id(tag)
-                    d_row[position] = (
-                        _CORRECT_CODE if tag == keep_tag else _INCORRECT_CODE
-                    )
-                    mask_row[position] = 1
-                previous_word_idx = word_idx
 
-            batch_labels.append(row)
-            batch_d_labels.append(d_row)
-            batch_masks.append(mask_row)
+#: Files smaller than this stay in one chunk. The pool would cost more than
+#: it saves.
+_PARSE_CHUNK_BYTES = 8 << 20
 
-        batch_end = batch_start + len(batch_labels)
-        labels[batch_start:batch_end] = torch.tensor(
-            batch_labels, dtype=torch.int32
-        )
-        d_labels[batch_start:batch_end] = torch.tensor(
-            batch_d_labels, dtype=torch.uint8
-        )
-        word_masks[batch_start:batch_end] = torch.tensor(
-            batch_masks, dtype=torch.uint8
-        )
 
-        if not lazy:
-            input_ids_batches.append(cast(torch.Tensor, encoded["input_ids"]))
-            attention_mask_batches.append(cast(torch.Tensor, encoded["attention_mask"]))
+def _parse_lines(
+    task: tuple[str, int, int, str, str],
+) -> tuple[list[list[str]], list[list[str]]]:
+    """Parse the lines in one byte range of a tagged file."""
+    path, start, stop, delimiter, secondary_delimiter = task
+    with open(path, "rb") as f:
+        f.seek(start)
+        data = f.read(stop - start)
 
-    if lazy:
-        return tag_table, labels, d_labels, word_masks, None, None
+    srcs: list[list[str]] = []
+    word_labels: list[list[str]] = []
+    for line in data.decode("utf-8").splitlines():
+        pairs = line.strip().split()
+        tokens = [p.split(delimiter)[0] for p in pairs]
+        tags = [p.split(delimiter)[1].split(secondary_delimiter)[0] for p in pairs]
+        srcs.append(tokens)
+        word_labels.append(tags)
+    return srcs, word_labels
 
-    if input_ids_batches:
-        input_ids = torch.cat(input_ids_batches, dim=0)
-        attention_mask = torch.cat(attention_mask_batches, dim=0)
-    else:
-        input_ids = torch.empty((0, max_length), dtype=torch.long)
-        attention_mask = torch.empty((0, max_length), dtype=torch.long)
 
-    return tag_table, labels, d_labels, word_masks, input_ids, attention_mask
+def _line_offsets(path: Path, n_chunks: int) -> list[int]:
+    """Byte offsets splitting a file into whole lines, one per chunk."""
+    size = path.stat().st_size
+    offsets = [0]
+    with open(path, "rb") as f:
+        for k in range(1, n_chunks):
+            f.seek(size * k // n_chunks)
+            f.readline()
+            offsets.append(f.tell())
+    offsets.append(size)
+    return offsets
 
 
 def load_tagger_file(
@@ -290,18 +449,27 @@ def load_tagger_file(
     secondary_delimiter: str = "SEPL__SEPR",
 ) -> tuple[list[list[str]], list[list[str]]]:
     """Parse 'tokenSEPL|||SEPRtag' lines. When a token carries several tags
-    (SEPL__SEPR), only the first is returned."""
+    (SEPL__SEPR), only the first is returned.
+
+    Large files are parsed in parallel byte ranges. The chunks are whole
+    lines, so the result is the same list the serial parse would build.
+    """
+    file_path = Path(path)
+    n_chunks = min(
+        os.cpu_count() or 1,
+        max(1, file_path.stat().st_size // _PARSE_CHUNK_BYTES),
+    )
+    offsets = _line_offsets(file_path, n_chunks)
+    chunks = [
+        (str(file_path), start, stop, delimiter, secondary_delimiter)
+        for start, stop in pairwise(offsets)
+    ]
+
     srcs: list[list[str]] = []
     word_labels: list[list[str]] = []
-
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            pairs = line.strip().split()
-            tokens = [p.split(delimiter)[0] for p in pairs]
-            tags = [p.split(delimiter)[1].split(secondary_delimiter)[0] for p in pairs]
-            srcs.append(tokens)
-            word_labels.append(tags)
-
+    for chunk_srcs, chunk_labels in map_chunks(_parse_lines, chunks):
+        srcs.extend(chunk_srcs)
+        word_labels.extend(chunk_labels)
     return srcs, word_labels
 
 
